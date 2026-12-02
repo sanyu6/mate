@@ -720,6 +720,7 @@ def _paged_mqa_logits_blockscale(
     logits_dtype: torch.dtype = torch.float32,
     indices: Optional[torch.Tensor] = None,
     is_kv_scale_m_major: bool = False,
+    logical_page_size: Optional[int] = None,
 ) -> torch.Tensor:
     r"""MXFP8 or MXFP4 block-scaled paged MQA logits for MP32.
 
@@ -793,7 +794,13 @@ def _paged_mqa_logits_blockscale(
         raise ValueError("logits_dtype must be torch.float32 or torch.bfloat16")
     if weights.dtype == torch.bfloat16 and logits_dtype != torch.bfloat16:
         raise ValueError("bfloat16 weights require bfloat16 logits")
-    page_size = kv_cache_with_scale.shape[1]
+    physical_page_size = kv_cache_with_scale.shape[1]
+    page_size = physical_page_size if logical_page_size is None else int(logical_page_size)
+    if page_size <= 0 or physical_page_size % page_size != 0:
+        raise ValueError(
+            f"logical_page_size={page_size} must divide physical_page_size={physical_page_size}"
+        )
+    sub_blocks = physical_page_size // page_size
     total_q = batch_size * next_n
     is_varlen = indices is not None
 
@@ -821,6 +828,7 @@ def _paged_mqa_logits_blockscale(
         is_kv_scale_m_major=is_kv_scale_m_major,
         weights_dtype=weights.dtype,
         logits_dtype=logits_dtype,
+        sub_blocks=sub_blocks,
     )
     paged_function = paged_module.get_function("paged_mqa_logits_blockscale")
     arguments = (
@@ -933,6 +941,7 @@ def paged_mqa_logits(
     indices: Optional[torch.Tensor] = None,
     is_kv_scale_m_major: bool = False,
     scale_q: Optional[torch.Tensor] = None,
+    logical_page_size: Optional[int] = None,
 ) -> torch.Tensor:
     r"""Paged MQA logits, dispatching to the MP31 or MP32 implementation.
 
@@ -993,6 +1002,7 @@ def paged_mqa_logits(
             logits_dtype,
             indices,
             is_kv_scale_m_major,
+            logical_page_size,
         )
     return fp8_paged_mqa_logits(
         q,

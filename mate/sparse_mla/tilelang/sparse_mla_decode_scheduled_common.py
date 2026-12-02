@@ -18,7 +18,7 @@ import torch
 import tilelang
 from tilelang import language as T
 
-from .fused_rope_cast import output_scale_exponent
+from .fused_rope_cast import output_scale_exponent, output_scale_exponent_mxfp8
 
 SCHEDULED_DECODE_PASS_CONFIGS = {
     tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
@@ -94,6 +94,7 @@ def make_scheduled_decode_combine(
     launch_by_scheduler=False,
     lse_layout="BHN",
     fused_groups=0,
+    fused_wo_a_groups=0,
 ):
     """Build the shared scheduled sparse decode combine macro.
 
@@ -284,69 +285,113 @@ def make_scheduled_decode_combine(
                                     ]
                                 )
 
-                    for i in T.unroll(elems_per_thread):
-                        flat_idx = warp_idx + m_block_idx * block_m
-                        sink_scale = T.alloc_var(accum_dtype)
-                        sink_scale = 1.0
-                        if has_attn_sink:
-                            sink_scale = T.if_then_else(
-                                global_lse[0] == T.infinity(accum_dtype),
-                                1.0,
+                    flat_idx_row = warp_idx + m_block_idx * block_m
+                    sink_scale = T.alloc_var(accum_dtype)
+                    sink_scale = 1.0
+                    if has_attn_sink:
+                        sink_scale = T.if_then_else(
+                            global_lse[0] == T.infinity(accum_dtype),
+                            1.0,
+                            1.0
+                            / (
                                 1.0
-                                / (
-                                    1.0
-                                    + T.exp2(
-                                        attn_sink[flat_idx % num_heads]
-                                        * 1.4426950408889634
-                                        - global_lse[0]
-                                    )
-                                ),
-                            )
-                        if fused_groups:
-                            value = T.alloc_var(accum_dtype)
-                            value = result[i] * sink_scale
-                            if i >= 14:
-                                partner = T.shfl_xor(value, 1)
-                                cosine = cos_sin[
-                                    positions[batch_idx],
-                                    ((i - 14) * 32 + lane_idx) // 2,
-                                ]
-                                sine = cos_sin[
-                                    positions[batch_idx],
-                                    32 + ((i - 14) * 32 + lane_idx) // 2,
-                                ]
-                                value = value * cosine + partner * T.if_then_else(
-                                    lane_idx % 2 == 0, sine, -sine
+                                + T.exp2(
+                                    attn_sink[flat_idx_row % num_heads]
+                                    * 1.4426950408889634
+                                    - global_lse[0]
                                 )
-                            amax = T.alloc_var(accum_dtype)
-                            amax = T.abs(value)
-                            for delta in T.unroll(5):
-                                amax = T.max(amax, T.shfl_xor(amax, 1 << delta))
-                            exponent = output_scale_exponent(amax)
+                            ),
+                        )
+                    if fused_wo_a_groups:
+                        head = flat_idx_row % num_heads
+                        group_heads = num_heads // fused_wo_a_groups
+                        grp = head // group_heads
+                        lh = head % group_heads
+                        for i in T.unroll(elems_per_thread):
+                            result[i] = result[i] * sink_scale
+                        pos = positions[batch_idx]
+                        for i in T.unroll(2):
+                            ri = 14 + i
+                            v = result[ri]
+                            partner = T.shfl_xor(v, 1)
+                            pair = (i * 32 + lane_idx) // 2
+                            cosine = cos_sin[pos, pair * 2]
+                            sine = cos_sin[pos, pair * 2 + 1]
+                            result[ri] = v * cosine + partner * T.if_then_else(
+                                lane_idx % 2 == 0, sine, -sine
+                            )
+                        amax_arr = T.alloc_local([elems_per_thread], accum_dtype)
+                        for i in T.unroll(elems_per_thread):
+                            amax_arr[i] = T.abs(result[i])
+                        for delta in T.unroll(5):
+                            for i in T.unroll(elems_per_thread):
+                                amax_arr[i] = T.max(
+                                    amax_arr[i], T.shfl_xor(amax_arr[i], 1 << delta)
+                                )
+                        rows_pad = T.ceildiv(batch, 4) * 4
+                        out_base = (
+                            (grp * rows_pad + batch_idx) * (group_heads * 512) + lh * 512
+                        )
+                        sf_base = grp * (group_heads * 16) + lh * 16
+                        for i in T.unroll(elems_per_thread):
+                            exponent = output_scale_exponent_mxfp8(amax_arr[i])
                             inv_scale = T.reinterpret("float32", (254 - exponent) << 23)
-                            head = flat_idx % num_heads
-                            group_heads = num_heads // fused_groups
-                            chunk = i * group_heads + head % group_heads
-                            output[
-                                batch_idx * num_heads * 512
-                                + head // group_heads * group_heads * 512
-                                + chunk * 32
-                                + lane_idx
-                            ] = T.Cast("float8_e4m3", value * inv_scale)
+                            val_c = T.max(T.min(result[i] * inv_scale, 448.0), -448.0)
+                            output[out_base + i * 32 + lane_idx] = T.Cast(
+                                "float8_e4m3", val_c
+                            )
                             if lane_idx == 0:
-                                byte = (
-                                    (head // group_heads * group_heads * 4 + chunk // 4)
-                                    * (T.ceildiv(batch, 4) * 4)
-                                    + batch_idx
-                                ) * 4 + chunk % 4
-                                output_sf[byte] = T.Cast("uint8", exponent)
-                        else:
-                            output[
-                                batch_idx,
-                                flat_idx // num_heads,
-                                flat_idx % num_heads,
-                                lane_idx + i * 32,
-                            ] = T.Cast(dtype, result[i] * sink_scale)
+                                output_sf[(sf_base + i) * rows_pad + batch_idx] = T.Cast(
+                                    "uint8", exponent
+                                )
+                    else:
+                        for i in T.unroll(elems_per_thread):
+                            flat_idx = flat_idx_row
+                            if fused_groups:
+                                value = T.alloc_var(accum_dtype)
+                                value = result[i] * sink_scale
+                                if i >= 14:
+                                    partner = T.shfl_xor(value, 1)
+                                    cosine = cos_sin[
+                                        positions[batch_idx],
+                                        ((i - 14) * 32 + lane_idx) // 2,
+                                    ]
+                                    sine = cos_sin[
+                                        positions[batch_idx],
+                                        32 + ((i - 14) * 32 + lane_idx) // 2,
+                                    ]
+                                    value = value * cosine + partner * T.if_then_else(
+                                        lane_idx % 2 == 0, sine, -sine
+                                    )
+                                amax = T.alloc_var(accum_dtype)
+                                amax = T.abs(value)
+                                for delta in T.unroll(5):
+                                    amax = T.max(amax, T.shfl_xor(amax, 1 << delta))
+                                exponent = output_scale_exponent(amax)
+                                inv_scale = T.reinterpret("float32", (254 - exponent) << 23)
+                                head = flat_idx % num_heads
+                                group_heads = num_heads // fused_groups
+                                chunk = i * group_heads + head % group_heads
+                                output[
+                                    batch_idx * num_heads * 512
+                                    + head // group_heads * group_heads * 512
+                                    + chunk * 32
+                                    + lane_idx
+                                ] = T.Cast("float8_e4m3", value * inv_scale)
+                                if lane_idx == 0:
+                                    byte = (
+                                        (head // group_heads * group_heads * 4 + chunk // 4)
+                                        * (T.ceildiv(batch, 4) * 4)
+                                        + batch_idx
+                                    ) * 4 + chunk % 4
+                                    output_sf[byte] = T.Cast("uint8", exponent)
+                            else:
+                                output[
+                                    batch_idx,
+                                    flat_idx // num_heads,
+                                    flat_idx % num_heads,
+                                    lane_idx + i * 32,
+                                ] = T.Cast(dtype, result[i] * sink_scale)
 
     return dsa_combine
 
@@ -885,6 +930,7 @@ def allocate_scheduled_decode_outputs(
     dtype: torch.dtype,
     device,
     support_split: bool,
+    out_batch: Optional[int] = None,
 ):
     if support_split:
         glse = torch.empty(
@@ -900,7 +946,7 @@ def allocate_scheduled_decode_outputs(
     else:
         glse = None
         out_partial = None
-    out = torch.empty((batch, seq_len, heads, dim), dtype=dtype, device=device)
+    out = torch.empty((batch if out_batch is None else out_batch, seq_len, heads, dim), dtype=dtype, device=device)
     lse = torch.empty((batch, heads, seq_len), dtype=torch.float32, device=device)
     return glse, out_partial, out, lse
 
@@ -933,6 +979,7 @@ def prepare_scheduled_decode_runtime(
     device,
     variant_name: str,
     support_split: bool = True,
+    out_batch: Optional[int] = None,
 ) -> ScheduledDecodeRuntime:
     num_mp_parts = int(tile_scheduler_metadata.shape[0])
     assert tile_scheduler_metadata.shape == (num_mp_parts, 8)
@@ -942,7 +989,7 @@ def prepare_scheduled_decode_runtime(
     attn_sink_arg = validate_attn_sink(attn_sink, heads)
     max_nums_splits = scheduled_max_num_splits(num_mp_parts, variant_name)
     glse, out_partial, out, lse = allocate_scheduled_decode_outputs(
-        batch, seq_len, heads, dim, num_mp_parts, out_dtype, device, support_split
+        batch, seq_len, heads, dim, num_mp_parts, out_dtype, device, support_split, out_batch=out_batch
     )
     return ScheduledDecodeRuntime(
         topk_length=topk_length_arg,

@@ -26,6 +26,68 @@ def allocate_output_scales(rows, heads, groups, device):
     return storage.permute(2, 0, 1)[:rows], storage.view(torch.uint8).flatten()
 
 
+def output_scale_exponent_mxfp8(amax):
+    """E8M0 exponent matching wo_a_mxfp8_musa: ceil_pow2(max(amax, 1e-30) / 448), capped at 254."""
+    bits = T.reinterpret("int32", T.max(amax, 1e-30) * (1.0 / 448.0))
+    return T.min((bits + 0x7FFFFF) >> 23, 254)
+
+
+def make_wo_a_mxfp8_epilogue(heads, groups, tile_heads, width=128, scale_store_lanes=4):
+    """Fused inverse-RoPE + block-32 MXFP8 quant writing directly to grouped WO-A layout:
+      o_q : [groups, rows, (heads // groups) * 512] float8_e4m3fn
+      o_sf: [groups, (heads // groups) * 16, rows] uint8
+    Expects interleaved cos_sin [max_pos, 64] = [cos0, sin0, cos1, sin1, ...].
+    """
+    group_heads = heads // groups
+    group_cols = group_heads * 512
+    group_blks = group_heads * 16
+
+    @T.macro
+    def store(acc, row, head_start, col_start, output, sf, positions, cos_sin):
+        rows = positions.shape[0]
+        rows_pad = T.ceildiv(rows, 4) * 4
+        output_flat = output
+        inv_scales = T.alloc_fragment((tile_heads, width // 32), "float32")
+        if col_start + width > 448:
+            pos = positions[row]
+            for h, d in T.Parallel(tile_heads, width):
+                col = col_start + d
+                if col >= 448:
+                    pair = (col - 448) // 2
+                    cosine = cos_sin[pos, pair * 2]
+                    sine = cos_sin[pos, pair * 2 + 1]
+                    v = acc[h, d]
+                    acc[h, d] = v * cosine + T.shfl_xor(v, 1) * T.if_then_else(
+                        d % 2 == 0, sine, -sine
+                    )
+        acc_3d = T.view(acc, (tile_heads, width // 32, 32))
+        T.reduce_absmax(acc_3d, inv_scales, dim=2)
+        for h, g in T.Parallel(tile_heads, width // 32):
+            exponent = output_scale_exponent_mxfp8(inv_scales[h, g])
+            inv_scales[h, g] = T.reinterpret("float32", (254 - exponent) << 23)
+            if head_start + h < heads and T.get_thread_binding() % scale_store_lanes == 0:
+                head = head_start + h
+                grp = head // group_heads
+                lh = head % group_heads
+                blk = lh * 16 + (col_start // 32 + g)
+                sf[(grp * group_blks + blk) * rows_pad + row] = T.Cast("uint8", exponent)
+        for h, d in T.Parallel(tile_heads, width):
+            if head_start + h < heads:
+                head = head_start + h
+                grp = head // group_heads
+                lh = head % group_heads
+                col = col_start + d
+                val = T.max(
+                    T.min(acc[h, d] * inv_scales[h, d // 32], 448.0),
+                    -448.0,
+                )
+                output_flat[
+                    (grp * rows_pad + row) * group_cols + lh * 512 + col
+                ] = T.Cast("float8_e4m3", val)
+
+    return store
+
+
 def make_output_epilogue(heads, groups, tile_heads, width=128):
     """Store a normalized FP32 SQMMA fragment directly in the Wv FP8 layout.
 

@@ -29,11 +29,12 @@ def gen_combine_shared_mhc_spec(
     comm_threads=128,
     gemm_stages=2,
     local_merge=False,
+    push_mode=False,
 ):
     if not isinstance(local_merge, bool):
         raise TypeError("local_merge must be bool")
     if (
-        producer_ctas not in (24, 32, 40)
+        not (1 <= producer_ctas <= 40)
         or comm_threads not in (128, 256, 512, 768)
         or gemm_stages not in (2, 3, 4)
     ):
@@ -82,6 +83,7 @@ def gen_combine_shared_mhc_spec(
                 comm_threads,
                 gemm_stages,
                 int(local_merge),
+                int(push_mode),
             ),
         )
     )
@@ -106,6 +108,7 @@ def gen_combine_shared_mhc_spec(
         comm_threads=comm_threads,
         gemm_stages=gemm_stages,
         local_merge=local_merge,
+        push_mode=push_mode,
         **config.__dict__,
     )
     spec = gen_jit_spec(
@@ -142,6 +145,7 @@ def get_combine_shared_mhc(
     comm_threads=128,
     gemm_stages=2,
     local_merge=False,
+    push_mode=False,
 ):
     name, spec = gen_combine_shared_mhc_spec(
         config,
@@ -159,6 +163,7 @@ def get_combine_shared_mhc(
         comm_threads,
         gemm_stages,
         local_merge,
+        push_mode,
     )
     module = spec.build_and_load()
     return module.get_function(name)

@@ -109,6 +109,96 @@ __global__ void __launch_bounds__(32, 1) get_mla_metadata_kernel(const GetDecodi
   __syncwarp();
 
   if (threadIdx.x == 0) {
+    int raw_total_blocks = 0;
+    int min_blocks = 0x7fffffff;
+    int max_blocks = 0;
+    for (int j = 0; j < batch_size; ++j) {
+      int nb = num_blocks_shared[j];
+      raw_total_blocks += nb;
+      if (nb < min_blocks) min_blocks = nb;
+      if (nb > max_blocks) max_blocks = nb;
+    }
+    const int balanced_blocks_per_mp = mutlass::ceil_div(raw_total_blocks, num_mp_parts);
+    const bool split_worthwhile =
+        (max_blocks - balanced_blocks_per_mp) >= fixed_overhead_num_blocks;
+    bool handled_balanced = false;
+    if (batch_size > 0 && batch_size <= num_mp_parts && !split_worthwhile) {
+      // One full batch row per MP without splitting: avoids both combine kernel
+      // overhead and unbalanced tail splits (e.g. 10+1) on 40+ MP GPUs.
+      num_splits_shared[0] = 0;
+      for (int i = 0; i < num_mp_parts; ++i) {
+        int m0[4];
+        if (i < batch_size) {
+          m0[0] = i;
+          m0[1] = first_block_idx_shared[i];
+          m0[2] = i;
+          m0[3] = seqlens_k_shared[i] == 0 ? 0 : last_block_idx_shared[i] + 1;
+          num_splits_shared[i + 1] = i + 1;
+        } else {
+          m0[0] = batch_size;
+          m0[1] = 0;
+          m0[2] = batch_size - 1;
+          m0[3] = seqlens_k_shared[batch_size - 1] == 0 ? 0 : last_block_idx_shared[batch_size - 1] + 1;
+        }
+        *reinterpret_cast<int4*>(tile_scheduler_metadata_ptr + i * TileSchedulerMetaDataSize) =
+            *reinterpret_cast<int4*>(m0);
+        tile_scheduler_metadata_ptr[i * TileSchedulerMetaDataSize + 4] = 0;
+      }
+      handled_balanced = true;
+    } else if (batch_size > 0 && num_mp_parts >= 2 * batch_size && (num_mp_parts % batch_size) == 0) {
+      int k = num_mp_parts / batch_size;
+      if (k <= 4 && min_blocks >= k && split_worthwhile) {
+        num_splits_shared[0] = 0;
+        for (int b = 0; b < batch_size; ++b) {
+          int nb = num_blocks_shared[b];
+          int fb = first_block_idx_shared[b];
+          num_splits_shared[b + 1] = (b + 1) * k;
+          for (int p = 0; p < k; ++p) {
+            int s_blk = (nb * p) / k;
+            int e_blk = (nb * (p + 1)) / k;
+            int row = b * k + p;
+            int m0[4] = {b, fb + s_blk, b, fb + e_blk};
+            *reinterpret_cast<int4*>(tile_scheduler_metadata_ptr + row * TileSchedulerMetaDataSize) =
+                *reinterpret_cast<int4*>(m0);
+            tile_scheduler_metadata_ptr[row * TileSchedulerMetaDataSize + 4] = p;
+          }
+        }
+        handled_balanced = true;
+      }
+    } else if (batch_size > 0 && num_mp_parts > batch_size && (num_mp_parts % batch_size) != 0 &&
+               split_worthwhile && raw_total_blocks >= num_mp_parts) {
+      int b_cur = 0, blk_cur = 0, s_idx = 0, cum = 0;
+      num_splits_shared[0] = 0;
+      for (int i = 0; i < num_mp_parts; ++i) {
+        int want = (raw_total_blocks * (i + 1)) / num_mp_parts - (raw_total_blocks * i) / num_mp_parts;
+        int m0[4] = {b_cur, (b_cur < batch_size ? first_block_idx_shared[b_cur] : 0) + blk_cur, 0, 0};
+        int m1 = s_idx;
+        int rem = want;
+        while (b_cur < batch_size && rem > 0) {
+          int avail = num_blocks_shared[b_cur] - blk_cur;
+          if (rem >= avail) {
+            cum += s_idx + 1;
+            num_splits_shared[b_cur + 1] = cum;
+            rem -= avail;
+            ++b_cur;
+            blk_cur = 0;
+            s_idx = 0;
+          } else {
+            blk_cur += rem;
+            ++s_idx;
+            rem = 0;
+          }
+        }
+        m0[2] = blk_cur > 0 ? b_cur : b_cur - 1;
+        m0[3] = blk_cur > 0 ? blk_cur + first_block_idx_shared[b_cur]
+                            : (seqlens_k_shared[b_cur - 1] == 0 ? 0 : last_block_idx_shared[b_cur - 1] + 1);
+        *reinterpret_cast<int4*>(tile_scheduler_metadata_ptr + i * TileSchedulerMetaDataSize) =
+            *reinterpret_cast<int4*>(m0);
+        tile_scheduler_metadata_ptr[i * TileSchedulerMetaDataSize + 4] = m1;
+      }
+      handled_balanced = true;
+    }
+    if (!handled_balanced) {
     int payload = mutlass::ceil_div(total_num_blocks, num_mp_parts) + fixed_overhead_num_blocks;
 
     int now_idx = 0, now_block = 0, now_n_split_idx = 0, cum_num_splits = 0;
@@ -148,6 +238,7 @@ __global__ void __launch_bounds__(32, 1) get_mla_metadata_kernel(const GetDecodi
     }
     // TODO: device assert under DEBUG macro
     // FLASH_DEVICE_ASSERT(now_idx == batch_size && now_block == 0 && now_n_split_idx == 0);
+    }
   }
   __syncwarp();
 

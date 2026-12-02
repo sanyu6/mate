@@ -2,6 +2,15 @@
 #include "mate/mega_moe/decode/fp4_fp4/decode_common.hpp"
 
 namespace mega_moe::decode::mp32::fp4_fp4 {
+__device__ __forceinline__ uint32_t match_expert9(uint32_t value) {
+  uint32_t peers=0xffffffffu;
+  #pragma unroll
+  for(int bit=0;bit<9;++bit) {
+    uint32_t ones=__ballot_sync(0xffffffffu,(value>>bit)&1u);
+    peers &= ((value>>bit)&1u) ? ones : ~ones;
+  }
+  return peers;
+}
 // Decoder pull: all routes remain distinct. Only small routing metadata is
 // read redundantly; FP4 payload is pulled solely by the owning expert rank.
 template <class L,
@@ -39,7 +48,7 @@ struct PullDispatchOnly {
     if (tid < R) {
       auto start = clock64();
       while (int32_t(load_acquire_global_u32(state + (tid + 1) * FlagWords) - expected) < 0) {
-        if (clock64() - start > 4000000000ull) {
+        if (clock64() - start > 40000000000ull) {
           atomicExch(&shared.timeout, 1u);
           break;
         }
@@ -97,12 +106,11 @@ struct PullDispatchOnly {
     }
     sync();
     if (tid < 32) {
-      uint32_t carry = 0, maximum = 0;
+      uint32_t carry = 0;
       for (int group = 0; group < G; group += 32) {
         int      expert = group + lane;
         uint32_t count  = expert < G ? shared.counts[expert] : 0;
         uint32_t value  = (count + 31) / 32 * 32;
-        if (tile_schedule != nullptr && schedule_tiles > 0 && blockIdx.x == 0) maximum = max(maximum, count);
         uint32_t inclusive = value;
         MUTE_UNROLL
         for (int delta = 1; delta < 32; delta <<= 1) {
@@ -113,11 +121,6 @@ struct PullDispatchOnly {
         carry += __shfl_sync(0xffffffffu, inclusive, 31);
       }
       if (lane == 0) shared.offsets[G] = carry;
-      if (tile_schedule != nullptr && schedule_tiles > 0 && blockIdx.x == 0) {
-        MUTE_UNROLL
-        for (int delta = 16; delta; delta >>= 1) maximum = max(maximum, __shfl_down_sync(0xffffffffu, maximum, delta));
-        if (lane == 0) shared.max_count = maximum;
-      }
     }
     if (tid == 0 && blockIdx.x == 0) atomicMax(status, int(shared.invalid));
     sync();
@@ -125,31 +128,21 @@ struct PullDispatchOnly {
       for (int e = tid; e < G; e += 128) __lsu_st_cache_hint(counts + e, int(shared.counts[e]), 4, 2, 1, 1);
       for (int e = tid; e <= G; e += 128) __lsu_st_cache_hint(offsets + e, int(shared.offsets[e]), 4, 2, 1, 1);
     }
-    // Common case preserves the primary task ordering. If an expert exceeds
-    // those slots, emit compact expert-major tasks from the existing M32
-    // offsets. Writers own disjoint intervals, so no extra barrier or serial
-    // scan of global task descriptors is needed. There is no expert row cap.
+    // Emit only live expert-major tasks. The padded M32 offsets are already an
+    // exclusive tile prefix, so writers own disjoint intervals without a scan.
     if (tile_schedule != nullptr && schedule_tiles > 0 && blockIdx.x == 0) {
       const int capacity = G * schedule_tiles;
-      if (shared.max_count <= uint32_t(schedule_tiles * 32)) {
-        for (int task = tid; task < capacity; task += 128) {
-          const int e = task / schedule_tiles, t = task % schedule_tiles;
-          tile_schedule[task] =
-              make_int4(e, shared.offsets[e] + t * 32, max(0, min(32, int(shared.counts[e]) - t * 32)), 0);
-        }
+      const int live_tiles = shared.offsets[G] / 32;
+      if (live_tiles > capacity) {
+        if (tid == 0) atomicMax(status, 3);
       } else {
-        const int live_tiles = shared.offsets[G] / 32;
-        if (live_tiles > capacity) {
-          if (tid == 0) atomicMax(status, 3);
-        } else {
-          for (int e = tid; e < G; e += 128) {
-            for (int t = 0; t * 32 < int(shared.counts[e]); ++t) {
-              tile_schedule[shared.offsets[e] / 32 + t] =
-                  make_int4(e, shared.offsets[e] + t * 32, min(32, int(shared.counts[e]) - t * 32), 0);
-            }
+        for (int e = tid; e < G; e += 128) {
+          for (int t = 0; t * 32 < int(shared.counts[e]); ++t) {
+            tile_schedule[shared.offsets[e] / 32 + t] =
+                make_int4(e, shared.offsets[e] + t * 32, min(32, int(shared.counts[e]) - t * 32), 0);
           }
-          for (int task = live_tiles + tid; task < capacity; task += 128) tile_schedule[task] = make_int4(0, 0, 0, 0);
         }
+        for (int task = live_tiles + tid; task < capacity; task += 128) tile_schedule[task] = make_int4(0, 0, 0, 0);
       }
     }
     // Stable owner-local route queue: distribute actual copies, not global
@@ -173,7 +166,7 @@ struct PullDispatchOnly {
           uint32_t mask    = __ballot_sync(0xffffffffu, mine);
           uint32_t encoded = uint32_t(idx);
           if constexpr (PrecomputeSlots) {
-            uint32_t peers  = __match_any_sync(0xffffffffu, uint32_t(id)) & mask;
+            uint32_t peers  = match_expert9(uint32_t(id)) & mask;
             int      leader = peers ? __ffs(peers) - 1 : 0;
             uint32_t prior  = 0;
             if (mine && lane == leader) prior = atomicAdd(shared.counts + id - int(sym.rank_idx) * G, __popc(peers));
@@ -232,11 +225,16 @@ struct PullDispatchOnly {
       }
     }
     sync();
+#if defined(DISPATCH_SKIP_DONE_BARRIER) && DISPATCH_SKIP_DONE_BARRIER
+    if (tid == 0) __threadfence();
+    sync();
+#else
     if (tid == 0) __threadfence_system();
     sync();
     // Per-CTA done signals are released after its reads and output publication.
     // A rank returns only when every local CTA has observed every peer's done.
     if (!exchange(sym, state, shared.sequence, shared, sync) && tid == 0) atomicMax(status, 2);
+#endif
   }
 };
 template <class Stage>

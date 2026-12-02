@@ -1,3 +1,4 @@
+#define COMBINE_PUSH {{ 1 if push_mode else 0 }}
 #define COMBINE_RING2 {{ 1 if ring2 else 0 }}
 #define COMBINE_FAST_QUANT {{ 1 if fast_quant else 0 }}
 #include "mate/mega_moe/decode/fp4_fp4/combine_shared.hpp"
@@ -38,11 +39,25 @@ __global__ __launch_bounds__(S::Threads) void boundary_kernel(
 {% if local_merge %}
  }
 {% endif %}
- if constexpr(Component==3 || Component==4){
+ if constexpr(Component==3){
+  __syncthreads();
+  for(int tile=blockIdx.x;tile<40;tile+={{ producer_ctas }}){
+   for(int v=threadIdx.x;v<24*16;v+=blockDim.x){
+    int row=v>>4, h=tile*128+((v&15)<<3);
+    uint4 sp=*reinterpret_cast<const uint4*>(shared+row*5120+h);
+    uint4 rp=*reinterpret_cast<const uint4*>(reduced+row*5120+h);
+    auto* sv=reinterpret_cast<const mutlass::bfloat16_t*>(&sp);
+    auto* rv=reinterpret_cast<const mutlass::bfloat16_t*>(&rp);
+    uint4 mp; auto* mv=reinterpret_cast<mutlass::bfloat16_t*>(&mp);
+    #pragma unroll
+    for(int j=0;j<8;j++) mv[j]=mutlass::bfloat16_t(__fadd_rn(float(sv[j]),float(rv[j])));
+    *reinterpret_cast<uint4*>(merged+row*5120+h)=mp;
+   }
+  }
+ } else if constexpr(Component==4){
   __syncthreads();
   for(int tile=blockIdx.x;tile<40;tile+={{ producer_ctas }}){
    for(int i=threadIdx.x;i<24*128;i+=blockDim.x){int row=i/128,h=tile*128+i%128;
-    // Preserve the local-shared BF16 rounding before the post FMA chain.
     auto y=mutlass::bfloat16_t(__fadd_rn(float(shared[row*5120+h]),float(reduced[row*5120+h])));
     merged[row*5120+h]=y;
     if constexpr(Component==4){

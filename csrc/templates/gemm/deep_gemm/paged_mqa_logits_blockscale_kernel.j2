@@ -92,6 +92,8 @@ void {{ func_name }}(
   constexpr int  kNumHeads        = {{ num_heads }};
   constexpr int  kHeadDim         = {{ headdim }};
   constexpr int  kPageSize        = {{ page_size }};
+  constexpr int  kSubBlocks       = {{ sub_blocks }};
+  constexpr int  kPhysicalPageSize = kPageSize * kSubBlocks;
   constexpr int  kTileKV          = {{ tile_kv }};
   constexpr int  kTileQH          = {{ tile_qh }};
   constexpr int  kNextN           = {{ next_n }};
@@ -131,7 +133,7 @@ void {{ func_name }}(
   TVM_FFI_ICHECK(num_heads == kNumHeads) << "Unexpected num_heads for this JIT kernel";
   TVM_FFI_ICHECK(physical_headdim * kQKVPackFactor == kHeadDim)
       << "Unexpected packed headdim for this JIT kernel";
-  TVM_FFI_ICHECK(page_size == kPageSize) << "Unexpected page_size for this JIT kernel";
+  TVM_FFI_ICHECK(page_size == kPhysicalPageSize) << "Unexpected page_size for this JIT kernel";
   TVM_FFI_ICHECK(num_kv_heads == 1 && fused_headdim == physical_headdim + 4)
       << "kv_cache_with_scale must have shape [num_blocks, page_size, 1, packed_headdim + 4]";
   TVM_FFI_ICHECK(kHeadDim % kScaleVectorSize == 0) << "headdim must be divisible by 32";
@@ -183,7 +185,13 @@ void {{ func_name }}(
 
   // Flatten contiguous [batch, next_n, heads, headdim] Q into [total_q * heads, headdim].
   auto stride_q      = make_stride(q.stride(2) * kQKVPackFactor, _1{});
-  auto stride_kv     = make_stride(kHeadDim, _1{}, kv_cache_stride * kQKVPackFactor);
+  auto stride_kv     = [&]() {
+    if constexpr (kSubBlocks == 1) {
+      return make_stride(kHeadDim, _1{}, kv_cache_stride * kQKVPackFactor);
+    } else {
+      return make_stride(kHeadDim, _1{}, Int<kPageSize * kHeadDim>{}, kv_cache_stride * kQKVPackFactor);
+    }
+  }();
   auto stride_w      = make_stride(_1{}, total_q * num_heads);
   auto stride_logits = make_stride(out.stride(0), _1{});
   uint32_t const* indices_ptr = nullptr;
@@ -208,10 +216,18 @@ void {{ func_name }}(
       }
     }();
     auto stride_sfkv = [&]() {
-      if constexpr (kIsKVScaleMajorM) {
-        return make_stride(_1{}, Int<kPageSize>{}, kv_cache_stride);
+      if constexpr (kSubBlocks == 1) {
+        if constexpr (kIsKVScaleMajorM) {
+          return make_stride(_1{}, Int<kPageSize>{}, kv_cache_stride);
+        } else {
+          return make_stride(Int<kScaleStorageBytes>{}, _1{}, kv_cache_stride);
+        }
       } else {
-        return make_stride(Int<kScaleStorageBytes>{}, _1{}, kv_cache_stride);
+        if constexpr (kIsKVScaleMajorM) {
+          return make_stride(_1{}, Int<kPhysicalPageSize>{}, Int<kPageSize>{}, kv_cache_stride);
+        } else {
+          return make_stride(Int<kScaleStorageBytes>{}, _1{}, Int<kPageSize * kScaleStorageBytes>{}, kv_cache_stride);
+        }
       }
     }();
 
@@ -219,7 +235,7 @@ void {{ func_name }}(
     auto* fused_kv_base = static_cast<uint8_t*>(kv_cache_with_scale.data_ptr());
     auto* kv_ptr = reinterpret_cast<Element const*>(fused_kv_base);
     auto* scale_kv_ptr = reinterpret_cast<mutlass::float_ue8m0_t const*>(
-        fused_kv_base + kPageSize * physical_headdim);
+        fused_kv_base + kPhysicalPageSize * physical_headdim);
     using Kernel = mate::deep_gemm::MP32PagedMQALogitsBlockScale<Element,
                                                                  {{ element_w_literal }},
                                                                  {{ out_element_literal }},
@@ -242,7 +258,8 @@ void {{ func_name }}(
                                                                  kStagesKV,
                                                                   kScaleStorageBytes,
                                                                  kIsQScaleMajorM,
-                                                                 kIsKVScaleMajorM>;
+                                                                 kIsKVScaleMajorM,
+                                                                 kSubBlocks>;
 
     typename Kernel::Arguments arguments{
         .total_num_token_q = static_cast<uint32_t>(total_q),
@@ -252,6 +269,7 @@ void {{ func_name }}(
         .stride_q          = stride_q,
         .ptr_kv            = kv_ptr,
         .stride_kv         = stride_kv,
+        .kv_block_stride_bytes = static_cast<uint64_t>(kv_cache_stride),
         .ptr_sfq           = static_cast<mutlass::float_ue8m0_t const*>(scale_q.data_ptr()),
         .stride_sfq        = stride_sfq,
         .ptr_sfkv          = scale_kv_ptr,

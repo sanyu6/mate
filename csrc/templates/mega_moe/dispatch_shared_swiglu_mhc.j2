@@ -1,3 +1,4 @@
+#define DISPATCH_SKIP_DONE_BARRIER 1
 #define DISPATCH_TACTIC {{ dispatch_tactic }}
 #define SHARED_EPILOGUE_TACTIC {{ epilogue_tactic }}
 #define MHC_KPARTS {{ k_parts }}
@@ -9,7 +10,7 @@
 #include "mate/mega_moe/decode/fp4_fp4/dispatch_shared_swiglu.hpp"
 #include "mate/mega_moe/prefill/fp4_fp4/prefill_host.hpp"
 template<class Stage, class Compute, int MhcCTAs, bool MhcOnly>
-__global__ __launch_bounds__(Stage::kNumThreads) void horizontal_kernel(
+__global__ __launch_bounds__(Stage::kNumThreads) void match9_horizontal_kernel(
     ::mega_moe::layout::SymBuffer<Stage::R> sym, typename Stage::Params params,
     uint8_t* payload, uint8_t* scales, uint4* metadata, int* counts, int* offsets, int* status,
     int tokens, mutlass::bfloat16_t* out, const mutlass::bfloat16_t* residual,
@@ -105,8 +106,8 @@ void {{ func_name }}(ffi::TensorView buffer,ffi::TensorView ptrs,ffi::TensorView
   }
   auto const& params=it->second;
   auto kernel=dev::dispatch_shared_swiglu_kernel<Stage>;
-  auto fused_kernel=horizontal_kernel<Stage,Compute,{{ mhc_ctas }},false>;
-  auto mhc_kernel=horizontal_kernel<Stage,Compute,{{ mhc_ctas }},true>;
+  auto fused_kernel=match9_horizontal_kernel<Stage,Compute,{{ mhc_ctas }},false>;
+  auto mhc_kernel=match9_horizontal_kernel<Stage,Compute,{{ mhc_ctas }},true>;
   static thread_local int checked_device=-1;
   if(checked_device!=d.device_id) {
     check_mp32(d,"dispatch shared GEMM1");host::mps(Stage::kNumCTAs,d);

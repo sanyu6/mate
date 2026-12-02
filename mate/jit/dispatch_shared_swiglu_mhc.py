@@ -69,7 +69,7 @@ def gen_dispatch_shared_swiglu_mhc_spec(
         raise ValueError(
             "schedule capacity must cover the total routed rows and M32 padding"
         )
-    name = "mate_dispatch_shared_swiglu_mhc_v7_parallel_schedule_" + "_".join(
+    name = "goal6_match9_dispatch_v1_" + "_".join(
         map(
             str,
             (

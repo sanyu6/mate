@@ -17,7 +17,7 @@ struct CombineSharedV1 {
   struct Shared {
     typename Gemm::Mainloop::SharedStorage gemm;
     uint32_t                               seq, timeout;
-    int                                    slots[R * 24 * 6];
+    int16_t                                slots[R * 24 * 6];
     float                                  weights[R * 24 * 6];
   };
   struct Bars {
@@ -34,7 +34,7 @@ struct CombineSharedV1 {
     if (tid < R) {
       auto start = clock64();
       while (int32_t(load_acquire_global_u32(state + (tid + 1) * 32) - epoch) < 0) {
-        if (clock64() - start > 4000000000ull) {
+        if (clock64() - start > 40000000000ull) {
           atomicExch(&sh.timeout, 1u);
           break;
         }

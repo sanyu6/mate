@@ -44,7 +44,8 @@ template <class ElementQKV_,
           uint32_t kStagesKV_          = 1,
           uint32_t kScaleStorageBytes_ = 4,
           bool     IsQScaleMajorM_     = false,
-          bool     IsKVScaleMajorM_    = false>
+          bool     IsKVScaleMajorM_    = false,
+          uint32_t kSubBlocks_         = 1>
 struct MP32PagedMQALogitsBlockScale {
   using ElementQKV         = ElementQKV_;
   using ElementAccumulator = float;
@@ -88,6 +89,8 @@ struct MP32PagedMQALogitsBlockScale {
   static constexpr int  kScaleStorageBytes = int(kScaleStorageBytes_);
   static constexpr bool IsQScaleMajorM     = IsQScaleMajorM_;
   static constexpr bool IsKVScaleMajorM    = IsKVScaleMajorM_;
+  static constexpr int  kSubBlocks         = int(kSubBlocks_);
+  static constexpr bool kUseWarpLoadSFKV   = (kSubBlocks > 1 && kPageSize == 8 && kIsMXFP4 && kHeaddim == 128 && !IsKVScaleMajorM);
 
   using TmeScaleWord =
       conditional_t<kScaleStorageBytes == 1, uint8_t, conditional_t<kScaleStorageBytes == 2, uint16_t, uint32_t>>;
@@ -102,6 +105,8 @@ struct MP32PagedMQALogitsBlockScale {
                 "MP32 paged blockscale MQA logits supports at most four consumer warpsquads");
   static_assert(kPageSize > 0 && kMmaKV % kPageSize == 0,
                 "MP32 paged blockscale MQA logits requires pages to divide MMA_KV");
+  static_assert(kSubBlocks >= 1 && (kSubBlocks & (kSubBlocks - 1)) == 0,
+                "MP32 paged blockscale MQA logits requires power-of-two sub-blocks");
   static_assert(kIsMXFP8 || kIsMXFP4, "MP32 paged blockscale MQA logits requires MXFP8 or MXFP4 operands");
   static_assert(kHeaddim > 0, "MP32 paged blockscale MQA logits requires a positive head dimension");
   static_assert(kHeaddim % QuantBlockTile == 0,
@@ -236,10 +241,26 @@ struct MP32PagedMQALogitsBlockScale {
           make_gmem_ptr(static_cast<ElementQKV const*>(nullptr)), repeat_like(StrideKV{}, int32_t(0)), StrideKV{}),
       SmemLayoutKVPage{},
       KVPageShape{}));
+  static MUTE_HOST_DEVICE auto make_kv_gmem_shape(uint32_t num_kv_blocks) {
+    if constexpr (kSubBlocks == 1) {
+      return make_shape(Int<kPageSize>{}, Int<kHeaddim>{}, num_kv_blocks);
+    } else {
+      return make_shape(Int<kPageSize>{}, Int<kHeaddim>{}, Int<kSubBlocks>{}, num_kv_blocks);
+    }
+  }
+
+  static MUTE_HOST_DEVICE auto make_sfkv_gmem_shape(uint32_t num_kv_blocks) {
+    if constexpr (kSubBlocks == 1) {
+      return make_shape(Int<kPageSize>{}, Int<kScaleStorageBytes>{}, num_kv_blocks);
+    } else {
+      return make_shape(Int<kPageSize>{}, Int<kScaleStorageBytes>{}, Int<kSubBlocks>{}, num_kv_blocks);
+    }
+  }
+
   using TME_SFKV   = decltype(make_tme_copy<TmeScaleWord>(
       MP31_TME_LOAD{},
       make_tensor(make_gmem_ptr(static_cast<ElementSF const*>(nullptr)),
-                  make_layout(make_shape(Int<kPageSize>{}, Int<kScaleStorageBytes>{}, int32_t(0)), StrideSFKV{})),
+                  make_layout(make_sfkv_gmem_shape(0), StrideSFKV{})),
       LoadLayoutSFKVPage{},
       shape(LoadLayoutSFKVPage{})));
   using TME_Logits = decltype(make_tme_copy(
@@ -264,7 +285,7 @@ struct MP32PagedMQALogitsBlockScale {
       ceil_div(int(cosize(SmemLayoutWStage{})) * sizeof_bits_v<ElementW>, 8) + int(cosize(LoadLayoutSFQStage{}));
   static constexpr int kTmeTransactionBytesKV =
       kNumConsumerWarpSquads * ceil_div(int(cosize(SmemLayoutKVStage{})) * sizeof_bits_v<ElementQKV>, 8) +
-      int(cosize(LoadLayoutSFKVStage{}));
+      (kUseWarpLoadSFKV ? 0 : int(cosize(LoadLayoutSFKVStage{})));
   // One producer warp feeds one consumer squad: kPagesPerMMA KV pages and their scales.
   static_assert(kTmeTransactionBytesKV % kNumConsumerWarpSquads == 0,
                 "MP32 paged MQA logits KV transaction bytes must split evenly across consumer squads");
@@ -304,6 +325,7 @@ struct MP32PagedMQALogitsBlockScale {
     StrideQ           stride_q;
     ElementQKV const* ptr_kv;
     StrideKV          stride_kv;
+    uint64_t          kv_block_stride_bytes;
     ElementSF const*  ptr_sfq;
     StrideSFQ         stride_sfq;
     ElementSF const*  ptr_sfkv;
@@ -333,6 +355,9 @@ struct MP32PagedMQALogitsBlockScale {
     TME_SFQ    tme_sfq;
     TME_KV     tme_kv;
     TME_SFKV   tme_sfkv;
+    uint8_t const* ptr_kv_bytes;
+    uint8_t const* ptr_sfkv_bytes;
+    uint64_t       kv_block_stride_bytes;
     TME_Logits tme_logits;
 
     uint32_t const*  context_lens;
@@ -382,14 +407,14 @@ struct MP32PagedMQALogitsBlockScale {
     TME_KV tme_kv =
         make_tme_copy<TmeQKVInternalType>(MP31_TME_LOAD{},
                                           make_tensor(make_gmem_ptr(args.ptr_kv),
-                                                      make_shape(Int<kPageSize>{}, Int<kHeaddim>{}, args.num_kv_blocks),
+                                                      make_kv_gmem_shape(args.num_kv_blocks),
                                                       args.stride_kv),
                                           SmemLayoutKVPage{},
                                           KVPageShape{});
     TME_SFKV tme_sfkv = make_tme_copy<TmeScaleWord>(
         MP31_TME_LOAD{},
         make_tensor(make_gmem_ptr(args.ptr_sfkv),
-                    make_shape(Int<kPageSize>{}, Int<kScaleStorageBytes>{}, args.num_kv_blocks),
+                    make_sfkv_gmem_shape(args.num_kv_blocks),
                     args.stride_sfkv),
         LoadLayoutSFKVPage{},
         shape(LoadLayoutSFKVPage{}));
@@ -410,6 +435,9 @@ struct MP32PagedMQALogitsBlockScale {
         .tme_sfq           = tme_sfq,
         .tme_kv            = tme_kv,
         .tme_sfkv          = tme_sfkv,
+        .ptr_kv_bytes      = reinterpret_cast<uint8_t const*>(args.ptr_kv),
+        .ptr_sfkv_bytes    = reinterpret_cast<uint8_t const*>(args.ptr_sfkv),
+        .kv_block_stride_bytes = args.kv_block_stride_bytes,
         .tme_logits        = tme_logits,
         .context_lens      = args.context_lens,
         .metadata          = args.metadata,
@@ -491,15 +519,28 @@ struct MP32PagedMQALogitsBlockScale {
     auto cta_tme_kv   = params.tme_kv.get_slice(0);
     auto cta_tme_sfkv = params.tme_sfkv.get_slice(0);
 
-    auto mKV     = params.tme_kv.get_tme_tensor(make_shape(Int<kPageSize>{}, Int<kHeaddim>{}, params.num_kv_blocks));
-    auto gKVFull = local_tile(mKV, KVPageShape{}, make_coord(_, _, _));
-    auto tKVgKV  = cta_tme_kv.partition_S(gKVFull(_, _, _0{}, _0{}, _));
+    auto mKV     = params.tme_kv.get_tme_tensor(make_kv_gmem_shape(params.num_kv_blocks));
     auto sKVLoad = make_tensor(make_smem_ptr(shared_storage.smem_kv.begin()), SmemLayoutKVLoad{});
 
-    auto mSFKV =
-        params.tme_sfkv.get_tme_tensor(make_shape(Int<kPageSize>{}, Int<kScaleStorageBytes>{}, params.num_kv_blocks));
-    auto gSFKVFull  = local_tile(mSFKV, shape(LoadLayoutSFKVPage{}), make_coord(_, _, _));
-    auto tSFKVgSFKV = cta_tme_sfkv.partition_S(gSFKVFull(_, _, _0{}, _0{}, _));
+    auto mSFKV = params.tme_sfkv.get_tme_tensor(make_sfkv_gmem_shape(params.num_kv_blocks));
+    auto tKVgKV = [&]() {
+      if constexpr (kSubBlocks == 1) {
+        auto gKVFull = local_tile(mKV, KVPageShape{}, make_coord(_, _, _));
+        return cta_tme_kv.partition_S(gKVFull(_, _, _0{}, _0{}, _));
+      } else {
+        auto gKVFull = local_tile(mKV, KVPageShape{}, make_coord(_, _, _, _));
+        return cta_tme_kv.partition_S(gKVFull(_, _, _0{}, _0{}, _, _));
+      }
+    }();
+    auto tSFKVgSFKV = [&]() {
+      if constexpr (kSubBlocks == 1) {
+        auto gSFKVFull = local_tile(mSFKV, shape(LoadLayoutSFKVPage{}), make_coord(_, _, _));
+        return cta_tme_sfkv.partition_S(gSFKVFull(_, _, _0{}, _0{}, _));
+      } else {
+        auto gSFKVFull = local_tile(mSFKV, shape(LoadLayoutSFKVPage{}), make_coord(_, _, _, _));
+        return cta_tme_sfkv.partition_S(gSFKVFull(_, _, _0{}, _0{}, _, _));
+      }
+    }();
     auto sSFKV      = make_tensor(make_smem_ptr(shared_storage.smem_sfkv.begin()), LoadLayoutSFKV{});
     auto tSFKVsSFKV = cta_tme_sfkv.partition_D(sSFKV);
 
@@ -530,18 +571,80 @@ struct MP32PagedMQALogitsBlockScale {
         page_coords[page] = coord;
       }
 
-      MUTE_UNROLL
-      for (int page = 0; page < kPagesPerMMA; ++page) {
-        uint32_t const page_idx_in_tile_kv = first_page + uint32_t(page);
-        uint32_t const page_coord          = page_coords[page];
+      if constexpr (kUseWarpLoadSFKV) {
+        // Pre-issue 4 warp LDG.32 SFKV loads first so HBM latency overlaps with
+        // all 15 TME_KV (512B) loads, then store SFKV + fence, then issue final TME_KV!
+        uint32_t const lane        = mutlass::canonical_lane_idx();
+        uint64_t const stride_b    = params.kv_block_stride_bytes;
+        uint32_t const sf_p_in_grp = lane >> 3;  // 0..3
+        uint32_t const sf_r_in_p   = lane & 7;   // 0..7
+        uint32_t* smem_sf_u32 =
+            reinterpret_cast<uint32_t*>(shared_storage.smem_sfkv.begin()) + kv_stage * kTileKV + first_page * 8u;
 
-        auto sKVPageLoad = local_tile(sKVLoad, KVPageShape{}, make_coord(page_idx_in_tile_kv, _0{}, kv_stage));
-        auto tKVsKVPage  = cta_tme_kv.partition_D(sKVPageLoad);
-        auto sKVPageDst  = make_tensor(sKVPageLoad.data(), tKVsKVPage.layout());
-        copy(params.tme_kv.with(kv_barrier_id), tKVgKV(_, _, _, page_coord), sKVPageDst);
-        copy(params.tme_sfkv.with(kv_barrier_id),
-             tSFKVgSFKV(_, _, _, page_coord),
-             tSFKVsSFKV(_, _, _, page_idx_in_tile_kv, kv_stage));
+        auto load_sf = [&](uint32_t pc) -> uint32_t {
+          uint32_t const pp = pc / uint32_t(kSubBlocks);
+          if (pp >= params.num_kv_blocks) return 0u;
+          uint32_t const sb = pc % uint32_t(kSubBlocks);
+          return __ldg(reinterpret_cast<uint32_t const*>(params.ptr_sfkv_bytes + uint64_t(pp) * stride_b) + sb * 8u + sf_r_in_p);
+        };
+        uint32_t const sf0 = load_sf(page_coords[0u + sf_p_in_grp]);
+        uint32_t const sf1 = load_sf(page_coords[4u + sf_p_in_grp]);
+        uint32_t const sf2 = load_sf(page_coords[8u + sf_p_in_grp]);
+        uint32_t const sf3 = load_sf(page_coords[12u + sf_p_in_grp]);
+
+        MUTE_UNROLL
+        for (int page = 0; page < 15; ++page) {
+          uint32_t const page_idx_in_tile_kv = first_page + uint32_t(page);
+          uint32_t const page_coord          = page_coords[page];
+          uint32_t const phys_page           = page_coord / uint32_t(kSubBlocks);
+          uint32_t const sub_block           = page_coord % uint32_t(kSubBlocks);
+          auto sKVPageLoad = local_tile(sKVLoad, KVPageShape{}, make_coord(page_idx_in_tile_kv, _0{}, kv_stage));
+          auto tKVsKVPage  = cta_tme_kv.partition_D(sKVPageLoad);
+          auto sKVPageDst  = make_tensor(sKVPageLoad.data(), tKVsKVPage.layout());
+          copy(params.tme_kv.with(kv_barrier_id), tKVgKV(_, _, _, sub_block, phys_page), sKVPageDst);
+        }
+
+        smem_sf_u32[0u * 8u + sf_p_in_grp * 8u + sf_r_in_p]  = sf0;
+        smem_sf_u32[4u * 8u + sf_p_in_grp * 8u + sf_r_in_p]  = sf1;
+        smem_sf_u32[8u * 8u + sf_p_in_grp * 8u + sf_r_in_p]  = sf2;
+        smem_sf_u32[12u * 8u + sf_p_in_grp * 8u + sf_r_in_p] = sf3;
+        __threadfence_block();
+        __syncwarp();
+
+        {
+          constexpr int page = 15;
+          uint32_t const page_idx_in_tile_kv = first_page + uint32_t(page);
+          uint32_t const page_coord          = page_coords[page];
+          uint32_t const phys_page           = page_coord / uint32_t(kSubBlocks);
+          uint32_t const sub_block           = page_coord % uint32_t(kSubBlocks);
+          auto sKVPageLoad = local_tile(sKVLoad, KVPageShape{}, make_coord(page_idx_in_tile_kv, _0{}, kv_stage));
+          auto tKVsKVPage  = cta_tme_kv.partition_D(sKVPageLoad);
+          auto sKVPageDst  = make_tensor(sKVPageLoad.data(), tKVsKVPage.layout());
+          copy(params.tme_kv.with(kv_barrier_id), tKVgKV(_, _, _, sub_block, phys_page), sKVPageDst);
+        }
+      } else {
+        MUTE_UNROLL
+        for (int page = 0; page < kPagesPerMMA; ++page) {
+          uint32_t const page_idx_in_tile_kv = first_page + uint32_t(page);
+          uint32_t const page_coord          = page_coords[page];
+
+          auto sKVPageLoad = local_tile(sKVLoad, KVPageShape{}, make_coord(page_idx_in_tile_kv, _0{}, kv_stage));
+          auto tKVsKVPage  = cta_tme_kv.partition_D(sKVPageLoad);
+          auto sKVPageDst  = make_tensor(sKVPageLoad.data(), tKVsKVPage.layout());
+          if constexpr (kSubBlocks == 1) {
+            copy(params.tme_kv.with(kv_barrier_id), tKVgKV(_, _, _, page_coord), sKVPageDst);
+            copy(params.tme_sfkv.with(kv_barrier_id),
+                 tSFKVgSFKV(_, _, _, page_coord),
+                 tSFKVsSFKV(_, _, _, page_idx_in_tile_kv, kv_stage));
+          } else {
+            uint32_t const phys_page = page_coord / uint32_t(kSubBlocks);
+            uint32_t const sub_block = page_coord % uint32_t(kSubBlocks);
+            copy(params.tme_kv.with(kv_barrier_id), tKVgKV(_, _, _, sub_block, phys_page), sKVPageDst);
+            copy(params.tme_sfkv.with(kv_barrier_id),
+                 tSFKVgSFKV(_, _, _, sub_block, phys_page),
+                 tSFKVsSFKV(_, _, _, page_idx_in_tile_kv, kv_stage));
+          }
+        }
       }
 
       ++pipeline_kv_write;

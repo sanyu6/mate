@@ -29,6 +29,7 @@ from ..sparse_mla_decode_scheduled_common import (
     validate_batch_lengths,
 )
 from ..sparse_mla_index_type import jit_for_tensor_addressing
+from ..fused_rope_cast import make_wo_a_mxfp8_epilogue
 
 from ....execution_context import raise_complete_if_dry_run
 
@@ -69,6 +70,7 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
     extra_cache_format="v4",
     has_q_rope=False,
     q_position_dtype="int64",
+    fused_wo_a_groups=0,
 ):
     assert dim == tilelang.math.next_power_of_2(dim), (
         f"haven't check padding correctness yet, dim={dim}"
@@ -121,8 +123,9 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
     extra_indices_stride_g = T.dynamic("extra_indices_stride_g")
 
     head_kv = num_heads // kv_group
+    o_batch = T.dynamic("o_batch") if fused_wo_a_groups else batch
     q_shape = [batch, seq_len, num_heads, dim]
-    o_shape = [batch, seq_len, num_heads, dim]
+    o_shape = [o_batch, seq_len, num_heads, dim]
     lse_shape = [batch, num_heads, seq_len]
     indices_shape = [batch, seq_len, kv_group, topk]
     extra_indices_shape = [batch, seq_len, kv_group, extra_topk]
@@ -211,17 +214,26 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
         head_repeats = 1
 
     heads_per_block = padded_head_kv if head_repeats == 1 else block_m
+    out_dtype = "float8_e4m3" if fused_wo_a_groups else dtype
+    store_fused_wo_a = (
+        make_wo_a_mxfp8_epilogue(
+            num_heads, fused_wo_a_groups, heads_per_block, width=128, scale_store_lanes=4
+        )
+        if fused_wo_a_groups
+        else None
+    )
     dsa_combine = make_scheduled_decode_combine(
         batch=batch,
         seq_len=seq_len,
         num_heads=num_heads,
         dim=dim,
         num_mp_parts=num_mp_parts,
-        dtype=dtype,
+        dtype=out_dtype,
         accum_dtype=accum_dtype,
         max_nums_splits=max_nums_splits,
         has_attn_sink=has_attn_sink,
         max_lse_init=-(2**30),
+        fused_wo_a_groups=fused_wo_a_groups,
     )
 
     @T.macro
@@ -274,8 +286,9 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
         wait_before_final=False,
         l0_start=0,
         l1_start=128,
-        out_dtype=dtype,
+        out_dtype=out_dtype,
         guard_invalid_heads=head_kv < block_m,
+        store_final=store_fused_wo_a,
     )
     finalize_right = make_scheduled_decode_finalize_right(
         h_per_block=heads_per_block,
@@ -285,8 +298,9 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
         wait_after_scale=False,
         r0_start=256,
         r1_start=384,
-        out_dtype=dtype,
+        out_dtype=out_dtype,
         guard_invalid_heads=head_kv < block_m,
+        store_final=store_fused_wo_a,
     )
 
     @T.macro
@@ -818,7 +832,8 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
         output_partial: T.Tensor(
             [batch + num_mp_parts, seq_len, num_heads, dim], accum_dtype
         ),  # type: ignore
-        output: T.Tensor(o_shape, dtype),  # type: ignore
+        output: T.Tensor(o_shape, out_dtype),  # type: ignore
+        output_sf: T.Tensor([o_batch * num_heads * 16 if fused_wo_a_groups else 1], "uint8"),  # type: ignore
         lse: T.Tensor(lse_shape, accum_dtype),  # type: ignore
         q_cosize: T.int64,
         kv_nope_cosize: T.int64,
@@ -1282,6 +1297,11 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
                                 sink_local[h_i] = attn_sink[h0 + h_i]
                             else:
                                 sink_local[h_i] = 0.0
+                    output_l_arg = (
+                        T.Buffer([o_batch * num_heads * dim], out_dtype, data=output.data, scope="global")
+                        if fused_wo_a_groups
+                        else output
+                    )
                     finalize_left(
                         b_i,
                         s_i,
@@ -1295,7 +1315,7 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
                         sink_scale_shared,
                         acc_o_l_0,
                         acc_o_l_1,
-                        output,
+                        output_l_arg,
                         output_partial,
                         lse,
                         glse,
@@ -1305,6 +1325,9 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
                         bar_final,
                         0,
                         sm_scale,
+                        output_sf=output_sf if fused_wo_a_groups else None,
+                        positions=q_rope_positions if fused_wo_a_groups else None,
+                        cos_sin=q_rope_cos_sin if fused_wo_a_groups else None,
                     )
                 elif tid < consumer0_threads:
                     kv_reg_l = T.alloc_local([consumer0_rows_per_thread * 32], dtype)
@@ -1661,6 +1684,11 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
                         T.sched_boundary()
                         phase_count[0] = phase_count[0] ^ 1
 
+                    output_r_arg = (
+                        T.Buffer([o_batch * num_heads * dim], out_dtype, data=output.data, scope="global")
+                        if fused_wo_a_groups
+                        else output
+                    )
                     finalize_right(
                         b_i,
                         s_i,
@@ -1671,13 +1699,16 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
                         acc_o_r_1,
                         sum_exp_inv_shared,
                         sink_scale_shared,
-                        output,
+                        output_r_arg,
                         output_partial,
                         n_split_idx,
                         num_splits,
                         bar_final,
                         0,
                         (b_i - begin_idx) & 1,
+                        output_sf=output_sf if fused_wo_a_groups else None,
+                        positions=q_rope_positions if fused_wo_a_groups else None,
+                        cos_sin=q_rope_cos_sin if fused_wo_a_groups else None,
                     )
                 else:
                     kperm_mask_local = T.alloc_local([4], "bool")
@@ -1818,15 +1849,35 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
 
         # V4 scheduled combine kernel. Only batches with more than one split
         # enter this stage; unsplit batches are already written by the split kernel.
-        dsa_combine(
-            tile_scheduler_metadata,
-            num_splits,
-            glse,
-            output_partial,
-            attn_sink,
-            output,
-            lse,
-        )
+        if fused_wo_a_groups:
+            output_flat = T.Buffer(
+                [o_batch * num_heads * dim],
+                out_dtype,
+                data=output.data,
+                scope="global",
+            )
+            dsa_combine(
+                tile_scheduler_metadata,
+                num_splits,
+                glse,
+                output_partial,
+                attn_sink,
+                output_flat,
+                lse,
+                output_sf=output_sf,
+                positions=q_rope_positions,
+                cos_sin=q_rope_cos_sin,
+            )
+        else:
+            dsa_combine(
+                tile_scheduler_metadata,
+                num_splits,
+                glse,
+                output_partial,
+                attn_sink,
+                output,
+                lse,
+            )
 
     return dsa_decode
 
@@ -1863,6 +1914,9 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
     extra_cache_format="v4",
     q_rope_positions=None,
     q_rope_cos_sin=None,
+    o_mxfp8_groups=0,
+    o_rope_positions=None,
+    o_rope_cos_sin=None,
 ):
     assert return_p_sum is False, "This kernel file is for decode only"
     assert q.dtype == torch.bfloat16, "q must be bfloat16"
@@ -1985,19 +2039,28 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
         if extra_topk_length_b is not None
         else indices.as_strided((batch,), (1,))
     )
+    fused_wo_a_groups = int(o_mxfp8_groups or 0)
     has_q_rope = q_rope_positions is not None or q_rope_cos_sin is not None
-    if has_q_rope:
-        assert q_rope_positions is not None and q_rope_cos_sin is not None, (
-            "q_rope_positions and q_rope_cos_sin must be provided together"
+    rope_pos = q_rope_positions if has_q_rope else o_rope_positions
+    rope_cs = q_rope_cos_sin if has_q_rope else o_rope_cos_sin
+    if fused_wo_a_groups:
+        assert seq_len == 1, "fused WO-A MXFP8 output requires seq_len == 1"
+        assert d_v == 512 and heads % fused_wo_a_groups == 0
+        assert rope_pos is not None and rope_cs is not None, (
+            "fused WO-A MXFP8 output requires positions and cos_sin"
         )
-        assert q_rope_positions.dtype in (torch.int32, torch.int64)
-        assert q_rope_positions.shape == (batch,)
-        assert q_rope_cos_sin.dtype == torch.float32
-        assert q_rope_cos_sin.ndim == 2 and q_rope_cos_sin.shape[1] == 64
-        assert q_rope_positions.device == q.device
-        assert q_rope_cos_sin.device == q.device
-        q_rope_positions = q_rope_positions.contiguous()
-        q_rope_cos_sin = q_rope_cos_sin.contiguous()
+    if rope_pos is not None or rope_cs is not None:
+        assert rope_pos is not None and rope_cs is not None, (
+            "rope positions and cos_sin must be provided together"
+        )
+        assert rope_pos.dtype in (torch.int32, torch.int64)
+        assert rope_pos.shape == (batch,)
+        assert rope_cs.dtype == torch.float32
+        assert rope_cs.ndim == 2 and rope_cs.shape[1] == 64
+        assert rope_pos.device == q.device
+        assert rope_cs.device == q.device
+        q_rope_positions = rope_pos.contiguous()
+        q_rope_cos_sin = rope_cs.contiguous()
         q_position_dtype = str(q_rope_positions.dtype).split(".")[-1]
     else:
         q_rope_positions = num_splits[:batch]
@@ -2005,6 +2068,7 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
             tile_scheduler_metadata.view(torch.float32).flatten()[:64].view(1, 64)
         )
         q_position_dtype = "int32"
+    rows_pad = (batch + 3) // 4 * 4 if fused_wo_a_groups else batch
     runtime = prepare_scheduled_decode_runtime(
         batch=batch,
         seq_len=seq_len,
@@ -2014,10 +2078,21 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
         attn_sink=attn_sink,
         tile_scheduler_metadata=tile_scheduler_metadata,
         num_splits=num_splits,
-        out_dtype=q.dtype,
+        out_dtype=torch.float8_e4m3fn if fused_wo_a_groups else q.dtype,
         device=q.device,
         variant_name="V4",
+        out_batch=rows_pad,
     )
+    if fused_wo_a_groups:
+        o_sf = torch.empty(
+            (fused_wo_a_groups, (heads // fused_wo_a_groups) * 16, rows_pad),
+            dtype=torch.uint8,
+            device=q.device,
+        )
+        o_sf_arg = o_sf.flatten()
+    else:
+        o_sf = None
+        o_sf_arg = num_splits.view(torch.uint8).flatten()[:1]
 
     assert runtime.glse is not None and runtime.out_partial is not None
     address_tensors = [
@@ -2067,6 +2142,7 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
         use_int64_cosize=(
             kernel_factory is not sparse_attention_decode_fwd_scheduled_kernel_v4
         ),
+        fused_wo_a_groups=fused_wo_a_groups,
     )
     if verbose:
         kernel.show_source()
@@ -2094,6 +2170,7 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
         runtime.glse,
         runtime.out_partial,
         runtime.out,
+        o_sf_arg,
         runtime.lse,
         # cosize is computed on the host and passed in as scalar arguments.
         cosize(q.shape, q.stride()),
@@ -2105,6 +2182,9 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
         cosize(extra_kv_scales.shape, extra_kv_scales.stride()),
     )
 
+    if fused_wo_a_groups:
+        o_q = runtime.out.view(fused_wo_a_groups, rows_pad, (heads // fused_wo_a_groups) * d_v)
+        return (o_q, o_sf), runtime.lse
     return runtime.out, runtime.lse
 
 

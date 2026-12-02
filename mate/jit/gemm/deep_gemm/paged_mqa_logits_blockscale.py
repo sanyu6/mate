@@ -64,6 +64,7 @@ class PagedMQALogitsBlockScaleJITConfig:
     is_kv_scale_m_major: bool = False
     weights_dtype: torch.dtype = torch.float32
     logits_dtype: torch.dtype = torch.float32
+    sub_blocks: int = 1
 
 
 PAGED_MQA_LOGITS_BLOCKSCALE_NUM_HEADS_OPTIONS = (8, 16, 32, 64)
@@ -146,9 +147,13 @@ def _validate_config(config: PagedMQALogitsBlockScaleJITConfig) -> None:
         raise ValueError(
             f"Unsupported paged blockscale MQA logits headdim={config.headdim}"
         )
-    if config.page_size not in PAGED_MQA_LOGITS_BLOCKSCALE_PAGE_SIZE_OPTIONS:
+    if config.page_size not in (8, 16, 32, 64, 128):
         raise ValueError(
             f"Unsupported paged blockscale MQA logits page_size={config.page_size}"
+        )
+    if config.sub_blocks < 1 or (config.sub_blocks & (config.sub_blocks - 1)) != 0:
+        raise ValueError(
+            f"Unsupported paged blockscale MQA logits sub_blocks={config.sub_blocks}"
         )
     if config.next_n < 1:
         raise ValueError("Paged blockscale MQA logits requires next_n >= 1")
@@ -192,6 +197,7 @@ def _config_dict(
         "num_heads": config.num_heads,
         "headdim": config.headdim,
         "page_size": config.page_size,
+        "sub_blocks": config.sub_blocks,
         "tile_kv": tile_kv,
         "tile_q": config.tile_qh // config.num_heads,
         "tile_qh": config.tile_qh,
@@ -231,7 +237,7 @@ def _dispatch_name(config: Mapping[str, object]) -> str:
         f"h{config['num_heads']}_"
         f"d{config['headdim']}_"
         f"bn{config['tile_qh']}_"
-        f"p{config['page_size']}_"
+        f"p{config['page_size']}{'sb' + str(config['sub_blocks']) if config['sub_blocks'] > 1 else ''}_"
         f"n{config['next_n']}_"
         f"{context_layout}_"
         f"sq{config['stages_q']}_"
@@ -299,6 +305,7 @@ def _load_module(
         bool,
         torch.dtype,
         torch.dtype,
+        int,
     ],
 ):
     config = PagedMQALogitsBlockScaleJITConfig(*frozen_config)
@@ -318,6 +325,7 @@ def get_paged_mqa_logits_blockscale_module(
     is_kv_scale_m_major: bool = False,
     weights_dtype: torch.dtype = torch.float32,
     logits_dtype: torch.dtype = torch.float32,
+    sub_blocks: int = 1,
 ):
     _, selected_tile_qh, _, stages_q, stages_kv = _get_paged_mqa_logits_blockscale_tile(
         num_heads, next_n
@@ -339,6 +347,7 @@ def get_paged_mqa_logits_blockscale_module(
         is_kv_scale_m_major=is_kv_scale_m_major,
         weights_dtype=weights_dtype,
         logits_dtype=logits_dtype,
+        sub_blocks=sub_blocks,
     )
     _validate_config(config)
     return _load_module(
@@ -357,6 +366,7 @@ def get_paged_mqa_logits_blockscale_module(
             config.is_kv_scale_m_major,
             config.weights_dtype,
             config.logits_dtype,
+            config.sub_blocks,
         )
     )
 

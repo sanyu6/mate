@@ -1,4 +1,7 @@
 #pragma once
+#ifndef COMBINE_PUSH
+#define COMBINE_PUSH 0
+#endif
 #ifndef COMBINE_RING2
 #define COMBINE_RING2 0
 #endif
@@ -20,7 +23,7 @@ struct CombineShared {
   struct Shared {
     typename Gemm::Mainloop::SharedStorage gemm;
     uint32_t                               seq, timeout;
-    int                                    slots[R * 24 * 6];
+    int16_t                                slots[R * 24 * 6];
     float                                  weights[R * 24 * 6];
   };
   struct Bars {
@@ -37,7 +40,7 @@ struct CombineShared {
     if (tid < R) {
       auto start = clock64();
       while (int32_t(load_acquire_global_u32(state + (tid + 1) * 32) - epoch) < 0) {
-        if (clock64() - start > 4000000000ull) {
+        if (clock64() - start > 40000000000ull) {
           atomicExch(&sh.timeout, 1u);
           break;
         }
@@ -125,7 +128,15 @@ struct CombineShared {
           auto* vals = reinterpret_cast<mutlass::bfloat16_t*>(&packet);
 #pragma unroll
           for (int j = 0; j < 8; j++) vals[j] = mutlass::bfloat16_t(__fmul_rn(acc[j], route_scale));
+          #if COMBINE_PUSH
+          {
+            int dst_rank = row / 24, local_row = row - dst_rank * 24;
+            int dst_idx = (int(sym.rank_idx) * 24 + local_row) * 5120 + h;
+            __lsu_st_cache_hint(reinterpret_cast<uint4*>(sym.map(partial + dst_idx, dst_rank)), packet, 4, 2, 1, 1);
+          }
+#else
           *reinterpret_cast<uint4*>(partial + row * 5120 + h) = packet;
+#endif
         }
       }
       __threadfence_system_noflush();
@@ -133,23 +144,33 @@ struct CombineShared {
       if (tid == 0) __threadfence_system();
       sync();
       exchange(sym, control, sh.seq - 1, sh, sync);
+#if !COMBINE_PUSH
       if (tid == 0) flushInv_byp();
       __threadfence_system_noflush();
       sync();
+#endif
       asm volatile("" ::: "memory");
       if (!sh.timeout) {
         for (int tile = blockIdx.x; tile < 5120 / FeatureTile; tile += CTAs) {
           for (int v = tid; v < 24 * (FeatureTile / 8); v += CommThreads) {
             int   row = v / (FeatureTile / 8), h = tile * FeatureTile + (v % (FeatureTile / 8)) * 8;
             int   idx    = (int(sym.rank_idx) * 24 + row) * 5120 + h;
+            #if COMBINE_PUSH
+            uint4 packet = __lsu_ld_cache_hint(reinterpret_cast<const uint4*>(partial + row * 5120 + h), 3, 3, 0, 0);
+#else
             uint4 packet = *reinterpret_cast<const uint4*>(sym.map(partial + idx, 0));
+#endif
             float acc[8];
             auto* vals = reinterpret_cast<mutlass::bfloat16_t*>(&packet);
 #pragma unroll
             for (int j = 0; j < 8; j++) acc[j] = float(vals[j]);
 #pragma unroll
             for (int peer = 1; peer < R; peer++) {
+              #if COMBINE_PUSH
+              packet = __lsu_ld_cache_hint(reinterpret_cast<const uint4*>(partial + (peer * 24 + row) * 5120 + h), 3, 3, 0, 0);
+#else
               packet = *reinterpret_cast<const uint4*>(sym.map(partial + idx, peer));
+#endif
 #pragma unroll
               for (int j = 0; j < 8; j++) acc[j] = __fadd_rn(acc[j], float(vals[j]));
             }

@@ -1042,6 +1042,7 @@ def fp8_fp4_paged_mqa_logits(
     logits_dtype: torch.dtype = torch.float32,
     indices: Optional[torch.Tensor] = None,
     is_kv_scale_m_major: bool = False,
+    logical_page_size: Optional[int] = None,
 ) -> torch.Tensor:
     q_values, scale_q = q
     scale_q = _unpack_int32_scale(scale_q)
@@ -1058,6 +1059,7 @@ def fp8_fp4_paged_mqa_logits(
         indices,
         is_kv_scale_m_major=is_kv_scale_m_major,
         scale_q=scale_q,
+        logical_page_size=logical_page_size,
     )
 
 
