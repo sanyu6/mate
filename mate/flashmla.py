@@ -319,6 +319,7 @@ def flash_mla_with_kvcache(
     o_mxfp8_groups: int = 0,
     o_rope_positions: Optional[torch.Tensor] = None,
     o_rope_cos_sin: Optional[torch.Tensor] = None,
+    horizontal_mhc: Optional[dict] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Mla forward with kv cache
@@ -397,6 +398,7 @@ def flash_mla_with_kvcache(
                 o_mxfp8_groups=o_mxfp8_groups,
                 o_rope_positions=o_rope_positions,
                 o_rope_cos_sin=o_rope_cos_sin,
+                horizontal_mhc=horizontal_mhc,
             )
         else:
             assert False, "Unsupported DSA backend"

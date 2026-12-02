@@ -155,6 +155,7 @@ def flashmla_sparse_decode(
     o_mxfp8_groups: int = 0,
     o_rope_positions: Optional[torch.Tensor] = None,
     o_rope_cos_sin: Optional[torch.Tensor] = None,
+    horizontal_mhc: Optional[dict] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Single FlashMLA sparse-decode dispatcher for V4 and V3.2."""
     return sparse_mla_decode_fwd(
@@ -176,4 +177,5 @@ def flashmla_sparse_decode(
         o_mxfp8_groups=o_mxfp8_groups,
         o_rope_positions=o_rope_positions,
         o_rope_cos_sin=o_rope_cos_sin,
+        horizontal_mhc=horizontal_mhc,
     )

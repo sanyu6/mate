@@ -25,11 +25,18 @@
 #include <tl_templates/musa/threadblock_swizzle.h>
 #pragma clang diagnostic pop
 
+#ifndef MHC_TCE_USE_TL_GEMM_SS
 #include "mate/mega_moe/decode/fp4_fp4/mhc_tce_mma.hpp"
+#endif
 namespace mate::mhc_tce_horizontal {
 __device__ void gemm(bfloat16_t* x, bfloat16_t* w, float* acc, int base) {
+#ifdef MHC_TCE_USE_TL_GEMM_SS
+  tl::gemm_ss<32, 32, 128, 4, 1, false, true, false, 128, 128, 0, 0, true, 32, 32, 64, 0, 16, 256, 256, 16, 256, 256>(
+      x, w, acc, base);
+#else
   mute::task_mhc::GemmTensorOp<32, 32, 128, 4, 1, false, true, false, bfloat16_t, bfloat16_t, float>::body(
       x, w, acc, base);
+#endif
 }
 template <SmemSwizzleGranularity sg, SmemSwizzleStride ss, SmemSwizzleLine sl, CacheHint ih, CacheHint oh>
 __device__ void load(const MUtensorDescriptor& desc, uint32_t bar, void* ptr, int c0, int c1, int d0, int d1) {

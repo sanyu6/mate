@@ -34,17 +34,22 @@ from ..fused_rope_cast import make_wo_a_mxfp8_epilogue
 from ....execution_context import raise_complete_if_dry_run
 
 
+from pathlib import Path
+
 TARGET = {"kind": "musa", "arch": "mp_32"}
+_MATE_INCLUDE_DIR = Path(__file__).resolve().parents[4] / "include"
+_SCHEDULED_DECODE_MHC_COMPILE_FLAGS = SCHEDULED_DECODE_COMPILE_FLAGS + [
+    f"-I{_MATE_INCLUDE_DIR}",
+    "-DMHC_KPARTS=10",
+    "-DMHC_TACTIC=3",
+    "-DMHC_TCE_USE_TL_GEMM_SS=1",
+    "-include",
+    str(_MATE_INCLUDE_DIR / "mate/mega_moe/decode/fp4_fp4/mhc_tce_dsa_bridge.hpp"),
+]
 MP32_SCORE_SWIZZLE = False
 
 
-@tilelang.jit(
-    out_idx=[],
-    target=TARGET,
-    pass_configs=SCHEDULED_DECODE_PASS_CONFIGS,
-    compile_flags=SCHEDULED_DECODE_COMPILE_FLAGS,
-)
-def sparse_attention_decode_fwd_scheduled_kernel_v4(
+def _build_sparse_attention_decode_fwd_scheduled_kernel_v4(
     num_heads,
     dim,
     *,
@@ -71,6 +76,7 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
     has_q_rope=False,
     q_position_dtype="int64",
     fused_wo_a_groups=0,
+    enable_horizontal_mhc=False,
 ):
     assert dim == tilelang.math.next_power_of_2(dim), (
         f"haven't check padding correctness yet, dim={dim}"
@@ -810,38 +816,45 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
                         even_value[0] * sine + odd_value[0] * cosine,
                     )
 
-    @T.prim_func
-    def dsa_decode(
-        q: q_type,
-        kv_nope: kv_nope_type,
-        kv_rope: kv_rope_type,
-        quant_scales: quant_scales_type,
-        indices: indices_type,
-        topk_length: T.Tensor([batch], indices_dtype),  # type: ignore
-        extra_kv_nope: extra_kv_nope_type,
-        extra_kv_rope: extra_kv_rope_type,
-        extra_quant_scales: extra_quant_scales_type,
-        extra_indices: extra_indices_type,
-        extra_topk_length: T.Tensor([batch], indices_dtype),  # type: ignore
-        attn_sink: T.Tensor([num_heads], accum_dtype),  # type: ignore
-        q_rope_positions: T.Tensor([batch], q_position_dtype),  # type: ignore
-        q_rope_cos_sin: T.Tensor([rope_positions, 64], "float32"),  # type: ignore
-        tile_scheduler_metadata: T.Tensor([num_mp_parts, 8], T.int32),  # type: ignore
-        num_splits: T.Tensor([batch + 1], T.int32),  # type: ignore
-        glse: T.Tensor([batch + num_mp_parts, seq_len, num_heads], accum_dtype),  # type: ignore
-        output_partial: T.Tensor(
-            [batch + num_mp_parts, seq_len, num_heads, dim], accum_dtype
-        ),  # type: ignore
-        output: T.Tensor(o_shape, out_dtype),  # type: ignore
-        output_sf: T.Tensor([o_batch * num_heads * 16 if fused_wo_a_groups else 1], "uint8"),  # type: ignore
-        lse: T.Tensor(lse_shape, accum_dtype),  # type: ignore
-        q_cosize: T.int64,
-        kv_nope_cosize: T.int64,
-        kv_rope_cosize: T.int64,
-        quant_scales_cosize: T.int64,
-        extra_kv_nope_cosize: T.int64,
-        extra_kv_rope_cosize: T.int64,
-        extra_quant_scales_cosize: T.int64,
+    @T.macro
+    def _dsa_decode_body(
+        q,
+        kv_nope,
+        kv_rope,
+        quant_scales,
+        indices,
+        topk_length,
+        extra_kv_nope,
+        extra_kv_rope,
+        extra_quant_scales,
+        extra_indices,
+        extra_topk_length,
+        attn_sink,
+        q_rope_positions,
+        q_rope_cos_sin,
+        tile_scheduler_metadata,
+        num_splits,
+        glse,
+        output_partial,
+        output,
+        output_sf,
+        lse,
+        q_cosize,
+        kv_nope_cosize,
+        kv_rope_cosize,
+        quant_scales_cosize,
+        extra_kv_nope_cosize,
+        extra_kv_rope_cosize,
+        extra_quant_scales_cosize,
+        mhc_pm=None,
+        mhc_ps=None,
+        mhc_comp=None,
+        mhc_descs=None,
+        mhc_scale=None,
+        mhc_base=None,
+        mhc_out=None,
+        mhc_rms_eps=1e-6,
+        mhc_hc_eps=1e-6,
     ):
         # V4 scheduled split main kernel. It follows the FlashMLA scheduler
         # contract: each program consumes one metadata part and either writes the
@@ -1847,6 +1860,25 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
                             )
                             phase_count[0] = phase_count[0] ^ 1
 
+            if enable_horizontal_mhc:
+                if bz >= 24 and bz < 34:
+                    T.sync_threads()
+                    tir.call_extern(
+                        "void",
+                        "mate_dsa_mhc_tce_horizontal_run",
+                        bz - 24,
+                        T.address_of(mhc_pm[0]),
+                        T.address_of(mhc_ps[0]),
+                        T.address_of(mhc_comp[0]),
+                        T.address_of(mhc_descs[0]),
+                        T.address_of(mhc_scale[0]),
+                        T.address_of(mhc_base[0]),
+                        T.address_of(mhc_out[0]),
+                        mhc_rms_eps,
+                        mhc_hc_eps,
+                        T.address_of(q_shared_l[0, 0]),
+                    )
+
         # V4 scheduled combine kernel. Only batches with more than one split
         # enter this stage; unsplit batches are already written by the split kernel.
         if fused_wo_a_groups:
@@ -1879,7 +1911,233 @@ def sparse_attention_decode_fwd_scheduled_kernel_v4(
                 lse,
             )
 
-    return dsa_decode
+    if not enable_horizontal_mhc:
+        @T.prim_func
+        def dsa_decode(
+            q: q_type,
+            kv_nope: kv_nope_type,
+            kv_rope: kv_rope_type,
+            quant_scales: quant_scales_type,
+            indices: indices_type,
+            topk_length: T.Tensor([batch], indices_dtype),  # type: ignore
+            extra_kv_nope: extra_kv_nope_type,
+            extra_kv_rope: extra_kv_rope_type,
+            extra_quant_scales: extra_quant_scales_type,
+            extra_indices: extra_indices_type,
+            extra_topk_length: T.Tensor([batch], indices_dtype),  # type: ignore
+            attn_sink: T.Tensor([num_heads], accum_dtype),  # type: ignore
+            q_rope_positions: T.Tensor([batch], q_position_dtype),  # type: ignore
+            q_rope_cos_sin: T.Tensor([rope_positions, 64], "float32"),  # type: ignore
+            tile_scheduler_metadata: T.Tensor([num_mp_parts, 8], T.int32),  # type: ignore
+            num_splits: T.Tensor([batch + 1], T.int32),  # type: ignore
+            glse: T.Tensor([batch + num_mp_parts, seq_len, num_heads], accum_dtype),  # type: ignore
+            output_partial: T.Tensor(
+                [batch + num_mp_parts, seq_len, num_heads, dim], accum_dtype
+            ),  # type: ignore
+            output: T.Tensor(o_shape, out_dtype),  # type: ignore
+            output_sf: T.Tensor([o_batch * num_heads * 16 if fused_wo_a_groups else 1], "uint8"),  # type: ignore
+            lse: T.Tensor(lse_shape, accum_dtype),  # type: ignore
+            q_cosize: T.int64,
+            kv_nope_cosize: T.int64,
+            kv_rope_cosize: T.int64,
+            quant_scales_cosize: T.int64,
+            extra_kv_nope_cosize: T.int64,
+            extra_kv_rope_cosize: T.int64,
+            extra_quant_scales_cosize: T.int64,
+        ):
+            _dsa_decode_body(
+                q, kv_nope, kv_rope, quant_scales, indices, topk_length,
+                extra_kv_nope, extra_kv_rope, extra_quant_scales, extra_indices, extra_topk_length,
+                attn_sink, q_rope_positions, q_rope_cos_sin, tile_scheduler_metadata, num_splits,
+                glse, output_partial, output, output_sf, lse,
+                q_cosize, kv_nope_cosize, kv_rope_cosize, quant_scales_cosize,
+                extra_kv_nope_cosize, extra_kv_rope_cosize, extra_quant_scales_cosize,
+            )
+
+        return dsa_decode
+
+    @T.prim_func
+    def dsa_decode_mhc(
+        q: q_type,
+        kv_nope: kv_nope_type,
+        kv_rope: kv_rope_type,
+        quant_scales: quant_scales_type,
+        indices: indices_type,
+        topk_length: T.Tensor([batch], indices_dtype),  # type: ignore
+        extra_kv_nope: extra_kv_nope_type,
+        extra_kv_rope: extra_kv_rope_type,
+        extra_quant_scales: extra_quant_scales_type,
+        extra_indices: extra_indices_type,
+        extra_topk_length: T.Tensor([batch], indices_dtype),  # type: ignore
+        attn_sink: T.Tensor([num_heads], accum_dtype),  # type: ignore
+        q_rope_positions: T.Tensor([batch], q_position_dtype),  # type: ignore
+        q_rope_cos_sin: T.Tensor([rope_positions, 64], "float32"),  # type: ignore
+        tile_scheduler_metadata: T.Tensor([num_mp_parts, 8], T.int32),  # type: ignore
+        num_splits: T.Tensor([batch + 1], T.int32),  # type: ignore
+        glse: T.Tensor([batch + num_mp_parts, seq_len, num_heads], accum_dtype),  # type: ignore
+        output_partial: T.Tensor(
+            [batch + num_mp_parts, seq_len, num_heads, dim], accum_dtype
+        ),  # type: ignore
+        output: T.Tensor(o_shape, out_dtype),  # type: ignore
+        output_sf: T.Tensor([o_batch * num_heads * 16 if fused_wo_a_groups else 1], "uint8"),  # type: ignore
+        lse: T.Tensor(lse_shape, accum_dtype),  # type: ignore
+        q_cosize: T.int64,
+        kv_nope_cosize: T.int64,
+        kv_rope_cosize: T.int64,
+        quant_scales_cosize: T.int64,
+        extra_kv_nope_cosize: T.int64,
+        extra_kv_rope_cosize: T.int64,
+        extra_quant_scales_cosize: T.int64,
+        mhc_pm: T.Tensor([10 * 24 * 24], "float32"),  # type: ignore
+        mhc_ps: T.Tensor([10 * 24 * 3], "float32"),  # type: ignore
+        mhc_comp: T.Tensor([1], "int32"),  # type: ignore
+        mhc_descs: T.Tensor([32], "int64"),  # type: ignore
+        mhc_scale: T.Tensor([3], "float32"),  # type: ignore
+        mhc_base: T.Tensor([24], "float32"),  # type: ignore
+        mhc_out: T.Tensor([576], "float32"),  # type: ignore
+        mhc_rms_eps: T.float32,
+        mhc_hc_eps: T.float32,
+    ):
+        _dsa_decode_body(
+            q, kv_nope, kv_rope, quant_scales, indices, topk_length,
+            extra_kv_nope, extra_kv_rope, extra_quant_scales, extra_indices, extra_topk_length,
+            attn_sink, q_rope_positions, q_rope_cos_sin, tile_scheduler_metadata, num_splits,
+            glse, output_partial, output, output_sf, lse,
+            q_cosize, kv_nope_cosize, kv_rope_cosize, quant_scales_cosize,
+            extra_kv_nope_cosize, extra_kv_rope_cosize, extra_quant_scales_cosize,
+            mhc_pm, mhc_ps, mhc_comp, mhc_descs, mhc_scale, mhc_base, mhc_out,
+            mhc_rms_eps, mhc_hc_eps,
+        )
+
+    return dsa_decode_mhc
+
+
+@tilelang.jit(
+    out_idx=[],
+    target=TARGET,
+    pass_configs=SCHEDULED_DECODE_PASS_CONFIGS,
+    compile_flags=SCHEDULED_DECODE_COMPILE_FLAGS,
+)
+def sparse_attention_decode_fwd_scheduled_kernel_v4(
+    num_heads,
+    dim,
+    *,
+    has_extra=False,
+    kv_group=1,
+    sm_scale=None,
+    block_m=64,
+    block_i=64,
+    threads=0,
+    consumer0_threads=256,
+    consumer1_threads=256,
+    producer_threads=128,
+    max_nums_splits=32,
+    has_attn_sink=False,
+    has_topk_length=False,
+    has_extra_topk_length=False,
+    page_block_size=64,
+    extra_page_block_size=64,
+    use_int64_cosize=False,
+    use_8byte_kv_loads=False,
+    fixed_topk=None,
+    cache_format="v4",
+    extra_cache_format="v4",
+    has_q_rope=False,
+    q_position_dtype="int64",
+    fused_wo_a_groups=0,
+):
+    return _build_sparse_attention_decode_fwd_scheduled_kernel_v4(
+        num_heads,
+        dim,
+        has_extra=has_extra,
+        kv_group=kv_group,
+        sm_scale=sm_scale,
+        block_m=block_m,
+        block_i=block_i,
+        threads=threads,
+        consumer0_threads=consumer0_threads,
+        consumer1_threads=consumer1_threads,
+        producer_threads=producer_threads,
+        max_nums_splits=max_nums_splits,
+        has_attn_sink=has_attn_sink,
+        has_topk_length=has_topk_length,
+        has_extra_topk_length=has_extra_topk_length,
+        page_block_size=page_block_size,
+        extra_page_block_size=extra_page_block_size,
+        use_int64_cosize=use_int64_cosize,
+        use_8byte_kv_loads=use_8byte_kv_loads,
+        fixed_topk=fixed_topk,
+        cache_format=cache_format,
+        extra_cache_format=extra_cache_format,
+        has_q_rope=has_q_rope,
+        q_position_dtype=q_position_dtype,
+        fused_wo_a_groups=fused_wo_a_groups,
+        enable_horizontal_mhc=False,
+    )
+
+
+@tilelang.jit(
+    out_idx=[],
+    target=TARGET,
+    pass_configs=SCHEDULED_DECODE_PASS_CONFIGS,
+    compile_flags=_SCHEDULED_DECODE_MHC_COMPILE_FLAGS,
+)
+def sparse_attention_decode_fwd_scheduled_kernel_v4_mhc(
+    num_heads,
+    dim,
+    *,
+    has_extra=False,
+    kv_group=1,
+    sm_scale=None,
+    block_m=64,
+    block_i=64,
+    threads=0,
+    consumer0_threads=256,
+    consumer1_threads=256,
+    producer_threads=128,
+    max_nums_splits=32,
+    has_attn_sink=False,
+    has_topk_length=False,
+    has_extra_topk_length=False,
+    page_block_size=64,
+    extra_page_block_size=64,
+    use_int64_cosize=False,
+    use_8byte_kv_loads=False,
+    fixed_topk=None,
+    cache_format="v4",
+    extra_cache_format="v4",
+    has_q_rope=False,
+    q_position_dtype="int64",
+    fused_wo_a_groups=0,
+):
+    return _build_sparse_attention_decode_fwd_scheduled_kernel_v4(
+        num_heads,
+        dim,
+        has_extra=has_extra,
+        kv_group=kv_group,
+        sm_scale=sm_scale,
+        block_m=block_m,
+        block_i=block_i,
+        threads=threads,
+        consumer0_threads=consumer0_threads,
+        consumer1_threads=consumer1_threads,
+        producer_threads=producer_threads,
+        max_nums_splits=max_nums_splits,
+        has_attn_sink=has_attn_sink,
+        has_topk_length=has_topk_length,
+        has_extra_topk_length=has_extra_topk_length,
+        page_block_size=page_block_size,
+        extra_page_block_size=extra_page_block_size,
+        use_int64_cosize=use_int64_cosize,
+        use_8byte_kv_loads=use_8byte_kv_loads,
+        fixed_topk=fixed_topk,
+        cache_format=cache_format,
+        extra_cache_format=extra_cache_format,
+        has_q_rope=has_q_rope,
+        q_position_dtype=q_position_dtype,
+        fused_wo_a_groups=fused_wo_a_groups,
+        enable_horizontal_mhc=True,
+    )
 
 
 def sparse_mla_decode_fwd_scheduled_interface_v4(
@@ -1917,6 +2175,7 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
     o_mxfp8_groups=0,
     o_rope_positions=None,
     o_rope_cos_sin=None,
+    horizontal_mhc=None,
 ):
     assert return_p_sum is False, "This kernel file is for decode only"
     assert q.dtype == torch.bfloat16, "q must be bfloat16"
@@ -2109,9 +2368,19 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
         q_rope_positions,
         q_rope_cos_sin,
     ]
-    kernel_factory = jit_for_tensor_addressing(
-        sparse_attention_decode_fwd_scheduled_kernel_v4, *address_tensors
+    use_horizontal_mhc = (
+        horizontal_mhc is not None
+        and batch == 24
+        and seq_len == 1
+        and threads == 640
+        and tile_scheduler_metadata.shape[0] >= 34
     )
+    base_kernel = (
+        sparse_attention_decode_fwd_scheduled_kernel_v4_mhc
+        if use_horizontal_mhc
+        else sparse_attention_decode_fwd_scheduled_kernel_v4
+    )
+    kernel_factory = jit_for_tensor_addressing(base_kernel, *address_tensors)
     use_8byte_kv_loads = kv_rope.stride(0) % 8 != 0
     if has_extra_inputs:
         use_8byte_kv_loads = use_8byte_kv_loads or extra_kv_rope.stride(0) % 8 != 0
@@ -2139,9 +2408,7 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
         extra_cache_format=extra_cache_format,
         has_q_rope=has_q_rope,
         q_position_dtype=q_position_dtype,
-        use_int64_cosize=(
-            kernel_factory is not sparse_attention_decode_fwd_scheduled_kernel_v4
-        ),
+        use_int64_cosize=(kernel_factory is not base_kernel),
         fused_wo_a_groups=fused_wo_a_groups,
     )
     if verbose:
@@ -2150,7 +2417,7 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
     attn_sink_arg = runtime.attn_sink
     if attn_sink_arg is None:
         attn_sink_arg = q.view(torch.float32).as_strided((heads,), (1,))
-    kernel(
+    kernel_args = [
         q,
         kv_nope,
         kv_rope,
@@ -2180,7 +2447,21 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
         cosize(extra_kv_nope.shape, extra_kv_nope.stride()),
         cosize(extra_kv_rope.shape, extra_kv_rope.stride()),
         cosize(extra_kv_scales.shape, extra_kv_scales.stride()),
-    )
+    ]
+    if use_horizontal_mhc:
+        kernel_args.extend([
+            horizontal_mhc["pm"],
+            horizontal_mhc["ps"],
+            horizontal_mhc["comp"],
+            horizontal_mhc["descs"],
+            horizontal_mhc["scale"],
+            horizontal_mhc["base"],
+            horizontal_mhc["out"],
+            float(horizontal_mhc["rms_eps"]),
+            float(horizontal_mhc["hc_eps"]),
+        ])
+        horizontal_mhc["executed"] = True
+    kernel(*kernel_args)
 
     if fused_wo_a_groups:
         o_q = runtime.out.view(fused_wo_a_groups, rows_pad, (heads // fused_wo_a_groups) * d_v)

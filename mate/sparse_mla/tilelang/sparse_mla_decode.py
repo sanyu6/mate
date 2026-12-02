@@ -86,6 +86,7 @@ def sparse_mla_decode_fwd(
     o_mxfp8_groups: int = 0,
     o_rope_positions: Optional[torch.Tensor] = None,
     o_rope_cos_sin: Optional[torch.Tensor] = None,
+    horizontal_mhc: Optional[dict] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Dispatch sparse decode by compile-time layout variant."""
 
@@ -143,6 +144,7 @@ def sparse_mla_decode_fwd(
             o_mxfp8_groups=o_mxfp8_groups,
             o_rope_positions=o_rope_positions,
             o_rope_cos_sin=o_rope_cos_sin,
+            horizontal_mhc=horizontal_mhc,
         )
 
     raise AssertionError(f"Unsupported sparse decode q.shape[-1]: {head_dim_q}")
@@ -228,6 +230,7 @@ def _sparse_decode_model1(
     o_mxfp8_groups: int = 0,
     o_rope_positions: Optional[torch.Tensor] = None,
     o_rope_cos_sin: Optional[torch.Tensor] = None,
+    horizontal_mhc: Optional[dict] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     assert head_dim_v == 512, "MODEL1 sparse decode only supports head_dim_v == 512"
     assert q.shape[-1] == 512, "MODEL1 sparse decode requires q.shape[-1] == 512"
@@ -361,6 +364,7 @@ def _sparse_decode_model1(
             o_mxfp8_groups=o_mxfp8_groups,
             o_rope_positions=o_rope_positions,
             o_rope_cos_sin=o_rope_cos_sin,
+            horizontal_mhc=horizontal_mhc,
             **shared_kwargs,
         )
     assert q_rope_positions is None and q_rope_cos_sin is None, (

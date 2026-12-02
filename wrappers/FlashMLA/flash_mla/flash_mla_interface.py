@@ -158,6 +158,7 @@ def flash_mla_with_kvcache(
     o_mxfp8_groups: int = 0,
     o_rope_positions: Optional[torch.Tensor] = None,
     o_rope_cos_sin: Optional[torch.Tensor] = None,
+    horizontal_mhc: Optional[dict] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     sched_meta = tile_scheduler_metadata
     if not isinstance(sched_meta, FlashMLASchedMeta):
@@ -242,6 +243,7 @@ def flash_mla_with_kvcache(
         o_mxfp8_groups=o_mxfp8_groups,
         o_rope_positions=o_rope_positions,
         o_rope_cos_sin=o_rope_cos_sin,
+        horizontal_mhc=horizontal_mhc,
     )
 
 
