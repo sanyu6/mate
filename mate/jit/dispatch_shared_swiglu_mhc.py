@@ -1,3 +1,4 @@
+import os
 from functools import cache
 from pathlib import Path
 from importlib.util import find_spec
@@ -92,6 +93,7 @@ def gen_dispatch_shared_swiglu_mhc_spec(
                 schedule_tiles,
                 *([] if max_rows == 24 else [f"mr{max_rows}"]),
                 *([] if not static_b24 else ["sb24"]),
+                *([] if os.environ.get("SGLANG_MUSA_SHARED_MR937_OPT", "1") != "1" else [f"cnonek{'128'}"]),
             ),
         )
     )
@@ -127,12 +129,23 @@ def gen_dispatch_shared_swiglu_mhc_spec(
         [path],
         generated_sources={path: source},
         extra_cflags=["-O3"],
-        extra_cuda_cflags=[
-            "-D__MUSA_ARCH_LIST__=320",
-            "-Od3",
-            "-fno-strict-aliasing",
-            "-std=c++17",
-        ],
+        extra_cuda_cflags=(
+            [
+                "-D__MUSA_ARCH_LIST__=320",
+                "-Od3",
+                "-fno-strict-aliasing",
+                "-std=c++17",
+            ]
+            + (
+                [
+                    "-DMP32_POOL_TME_A_OUTER_HINT=0",
+                    "-DSHARED_TILE_K=" + "128",
+                    "-fno-signed-zeros",
+                ]
+                if os.environ.get("SGLANG_MUSA_SHARED_MR937_OPT", "1") == "1"
+                else []
+            )
+        ),
         target_arch=arch,
         extra_include_paths=[
             env.MATE_INCLUDE_DIR,

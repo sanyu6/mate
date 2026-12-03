@@ -1,3 +1,4 @@
+import os
 """Boundary modes 0..6 are unchanged; mode7 writes post-only updated residual.
 
 Mode7 retains merged for diagnostics, but does not consume pre/gamma or write
@@ -88,6 +89,7 @@ def gen_combine_shared_mhc_spec(
                 int(push_mode),
                 *([] if max_tokens == 24 else [f"mt{max_tokens}"]),
                 *(["st"] if static_tokens else []),
+                *([] if os.environ.get("SGLANG_MUSA_SHARED_MR937_OPT", "1") != "1" else [f"cnonek{'128'}"]),
             ),
         )
     )
@@ -122,7 +124,18 @@ def gen_combine_shared_mhc_spec(
         [path],
         generated_sources={path: source},
         extra_cflags=["-O3"],
-        extra_cuda_cflags=["-Od3", "-fno-strict-aliasing", "-std=c++17"],
+        extra_cuda_cflags=(
+            ["-Od3", "-fno-strict-aliasing", "-std=c++17"]
+            + (
+                [
+                    "-DMP32_POOL_TME_A_OUTER_HINT=0",
+                    "-DSHARED_TILE_K=" + "128",
+                    "-fno-signed-zeros",
+                ]
+                if os.environ.get("SGLANG_MUSA_SHARED_MR937_OPT", "1") == "1"
+                else []
+            )
+        ),
         target_arch=arch,
         extra_include_paths=[
             env.MATE_INCLUDE_DIR,

@@ -1,9 +1,19 @@
 #pragma once
 
+#include <cstdint>
+
 #include "mudnn_utils.hpp"
 #include "op_utils.hpp"
 
 namespace mate::gemm::common {
+
+// Native MX values match the corresponding muDNN SetScaleV2 modes.
+enum class InputScaleEncoding : int64_t {
+  None  = 0,
+  UE8M0 = 1,
+  UE4M3 = 2,
+  FP32  = 3,
+};
 
 inline void fill_zero_tensor(ffi::TensorView tensor) {
   if (tensor.numel() == 0) {
