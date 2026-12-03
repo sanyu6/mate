@@ -23,6 +23,8 @@ def gen_dispatch_shared_swiglu_mhc_spec(
     epilogue_tactic=0,
     dispatch_tactic=0,
     schedule_tiles=0,
+    max_rows=24,
+    static_b24=False,
 ):
     if (
         isinstance(num_ctas, bool)
@@ -64,7 +66,7 @@ def gen_dispatch_shared_swiglu_mhc_spec(
     groups = config.experts // config.ranks
     if (
         schedule_tiles
-        and groups * schedule_tiles < groups + config.ranks * 24 * config.topk // 32
+        and groups * schedule_tiles < groups + config.ranks * max_rows * config.topk // 32
     ):
         raise ValueError(
             "schedule capacity must cover the total routed rows and M32 padding"
@@ -88,6 +90,8 @@ def gen_dispatch_shared_swiglu_mhc_spec(
                 epilogue_tactic,
                 dispatch_tactic,
                 schedule_tiles,
+                *([] if max_rows == 24 else [f"mr{max_rows}"]),
+                *([] if not static_b24 else ["sb24"]),
             ),
         )
     )
@@ -114,6 +118,8 @@ def gen_dispatch_shared_swiglu_mhc_spec(
         epilogue_tactic=epilogue_tactic,
         dispatch_tactic=dispatch_tactic,
         schedule_tiles=schedule_tiles,
+        max_rows=max_rows,
+        static_b24=static_b24,
         **config.__dict__,
     )
     spec = gen_jit_spec(
@@ -156,6 +162,8 @@ def get_dispatch_shared_swiglu_mhc(
     epilogue_tactic=0,
     dispatch_tactic=0,
     schedule_tiles=0,
+    max_rows=24,
+    static_b24=False,
 ):
     name, spec = gen_dispatch_shared_swiglu_mhc_spec(
         config,
@@ -173,6 +181,8 @@ def get_dispatch_shared_swiglu_mhc(
         epilogue_tactic,
         dispatch_tactic,
         schedule_tiles,
+        max_rows,
+        static_b24,
     )
     module = spec.build_and_load()
     return module.get_function(name)

@@ -215,14 +215,15 @@ template <class L,
           int      FeatureTile = 128,
           int      TokenTile   = 32,
           int      Stages      = 2,
-          int      GemmCTAs    = CTAs>
+          int      GemmCTAs    = CTAs,
+          int      MaxRows     = (DISPATCH_TACTIC >= 2 ? 24 : 128)>
 struct DispatchSharedSwiGlu {
   using Gemm                           = SharedFp8SwiGlu<L::kHidden, N, FeatureTile, TokenTile, Stages>;
   using Dispatch                       = PullDispatchOnly<L,
                                                           CTAs,
                                                           Padded,
                                                           32,
-                                                          (DISPATCH_TACTIC >= 2 ? 24 : 128),
+                                                          MaxRows,
                                                           (DISPATCH_TACTIC >= 2),
                                                           (DISPATCH_TACTIC == 4)>;
   using Pipeline                       = typename Gemm::Pipeline;
@@ -265,7 +266,9 @@ struct DispatchSharedSwiGlu {
                              float                       limit,
                              int                         cta_index      = -1,
                              int4*                       tile_schedule  = nullptr,
-                             int                         schedule_tiles = 0) {
+                             int                         schedule_tiles = 0,
+                             int                         sfb_tokens     = -1) {
+    int gemm_tokens = (sfb_tokens > 0) ? sfb_tokens : tokens;
     int   cta      = cta_index < 0 ? int(blockIdx.x) : cta_index;
     auto& shared   = *reinterpret_cast<SharedStorage*>(smem);
     auto* barriers = reinterpret_cast<BarrierStorage*>(0);
@@ -311,9 +314,9 @@ struct DispatchSharedSwiGlu {
       }
     }
     if (cta < GemmCTAs && tid >= kProducerThread && tid < kProducerThread + 32) {
-      auto inputs       = typename Gemm::Mainloop{}.load_init(make_shape(N, tokens, L::kHidden, 1), params);
+      auto inputs       = typename Gemm::Mainloop{}.load_init(make_shape(N, gemm_tokens, L::kHidden, 1), params);
       auto write        = mutlass::make_producer_start_state<Pipeline>();
-      int  token_blocks = (tokens + TokenTile - 1) / TokenTile;
+      int  token_blocks = (gemm_tokens + TokenTile - 1) / TokenTile;
       for (int task = cta; task < (N / FeatureTile) * token_blocks; task += GemmCTAs) {
         Gemm::load(inputs,
                    task / token_blocks,
@@ -324,15 +327,15 @@ struct DispatchSharedSwiGlu {
                    write);
       }
     } else if (cta < GemmCTAs && tid >= kMmaThread && tid < kMmaThread + Gemm::NumMmaThreads) {
-      auto                 inputs = typename Gemm::Mainloop{}.load_init(make_shape(N, tokens, L::kHidden, 1), params);
+      auto                 inputs = typename Gemm::Mainloop{}.load_init(make_shape(N, gemm_tokens, L::kHidden, 1), params);
       typename Gemm::State read;
       uint32_t             epiphase     = 0;
-      int                  token_blocks = (tokens + TokenTile - 1) / TokenTile;
+      int                  token_blocks = (gemm_tokens + TokenTile - 1) / TokenTile;
       for (int task = cta; task < (N / FeatureTile) * token_blocks; task += GemmCTAs) {
         Gemm::compute(inputs,
                       task / token_blocks,
                       task % token_blocks,
-                      tokens,
+                      gemm_tokens,
                       reinterpret_cast<char*>(&shared.gemm),
                       pipe,
                       read,
@@ -365,5 +368,25 @@ __global__ __launch_bounds__(Stage::kNumThreads) void dispatch_shared_swiglu_ker
   extern __shared__ __align__(256) char smem[];
   Stage::run(
       sym, params, payload, scales, metadata, counts, offsets, status, tokens, out, smem, output_q, output_sf, limit);
+}
+template <class Stage>
+__global__ __launch_bounds__(Stage::kNumThreads) void dispatch_shared_swiglu_kernel_sfb(
+    MUTLASS_GRID_CONSTANT layout::SymBuffer<Stage::R> const sym,
+    MUTLASS_GRID_CONSTANT typename Stage::Params const      params,
+    uint8_t*                                                payload,
+    uint8_t*                                                scales,
+    uint4*                                                  metadata,
+    int*                                                    counts,
+    int*                                                    offsets,
+    int*                                                    status,
+    int                                                     tokens,
+    int                                                     sfb_tokens,
+    mutlass::bfloat16_t*                                    out,
+    uint8_t*                                                output_q,
+    uint8_t*                                                output_sf,
+    float                                                   limit) {
+  extern __shared__ __align__(256) char smem[];
+  Stage::run(
+      sym, params, payload, scales, metadata, counts, offsets, status, tokens, out, smem, output_q, output_sf, limit, -1, nullptr, 0, sfb_tokens);
 }
 }  // namespace mega_moe::decode::mp32::fp4_fp4

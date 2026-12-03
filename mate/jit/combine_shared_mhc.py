@@ -30,6 +30,8 @@ def gen_combine_shared_mhc_spec(
     gemm_stages=2,
     local_merge=False,
     push_mode=False,
+    max_tokens=24,
+    static_tokens=False,
 ):
     if not isinstance(local_merge, bool):
         raise TypeError("local_merge must be bool")
@@ -84,6 +86,8 @@ def gen_combine_shared_mhc_spec(
                 gemm_stages,
                 int(local_merge),
                 int(push_mode),
+                *([] if max_tokens == 24 else [f"mt{max_tokens}"]),
+                *(["st"] if static_tokens else []),
             ),
         )
     )
@@ -109,6 +113,8 @@ def gen_combine_shared_mhc_spec(
         gemm_stages=gemm_stages,
         local_merge=local_merge,
         push_mode=push_mode,
+        max_tokens=max_tokens,
+        static_tokens=static_tokens,
         **config.__dict__,
     )
     spec = gen_jit_spec(
@@ -146,6 +152,8 @@ def get_combine_shared_mhc(
     gemm_stages=2,
     local_merge=False,
     push_mode=False,
+    max_tokens=24,
+    static_tokens=False,
 ):
     name, spec = gen_combine_shared_mhc_spec(
         config,
@@ -164,6 +172,8 @@ def get_combine_shared_mhc(
         gemm_stages,
         local_merge,
         push_mode,
+        max_tokens,
+        static_tokens,
     )
     module = spec.build_and_load()
     return module.get_function(name)

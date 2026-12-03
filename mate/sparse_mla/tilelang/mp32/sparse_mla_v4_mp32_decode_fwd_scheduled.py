@@ -1877,6 +1877,7 @@ def _build_sparse_attention_decode_fwd_scheduled_kernel_v4(
                         mhc_rms_eps,
                         mhc_hc_eps,
                         T.address_of(q_shared_l[0, 0]),
+                        o_batch,
                     )
 
         # V4 scheduled combine kernel. Only batches with more than one split
@@ -1988,13 +1989,13 @@ def _build_sparse_attention_decode_fwd_scheduled_kernel_v4(
         extra_kv_nope_cosize: T.int64,
         extra_kv_rope_cosize: T.int64,
         extra_quant_scales_cosize: T.int64,
-        mhc_pm: T.Tensor([10 * 24 * 24], "float32"),  # type: ignore
-        mhc_ps: T.Tensor([10 * 24 * 3], "float32"),  # type: ignore
+        mhc_pm: T.Tensor([10 * batch * 24], "float32"),  # type: ignore
+        mhc_ps: T.Tensor([10 * batch * 3], "float32"),  # type: ignore
         mhc_comp: T.Tensor([1], "int32"),  # type: ignore
         mhc_descs: T.Tensor([32], "int64"),  # type: ignore
         mhc_scale: T.Tensor([3], "float32"),  # type: ignore
         mhc_base: T.Tensor([24], "float32"),  # type: ignore
-        mhc_out: T.Tensor([576], "float32"),  # type: ignore
+        mhc_out: T.Tensor([batch * 24], "float32"),  # type: ignore
         mhc_rms_eps: T.float32,
         mhc_hc_eps: T.float32,
     ):
@@ -2370,7 +2371,7 @@ def sparse_mla_decode_fwd_scheduled_interface_v4(
     ]
     use_horizontal_mhc = (
         horizontal_mhc is not None
-        and batch == 24
+        and 1 <= batch <= 96
         and seq_len == 1
         and threads == 640
         and tile_scheduler_metadata.shape[0] >= 34
